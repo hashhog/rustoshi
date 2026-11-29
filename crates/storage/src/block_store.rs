@@ -3179,3 +3179,7 @@ mod format_v2_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "perf_fix2_flat_file_tests.rs"]
+mod perf_fix2_flat_file_tests;
