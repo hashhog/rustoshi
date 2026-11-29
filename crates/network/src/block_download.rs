@@ -94,6 +94,54 @@ const DOWNLOAD_WINDOW_SIZE: u32 = 1024;
 /// enqueueing 131K blocks, with only periodic retries of 2-8 blocks).
 pub const MAX_RECEIVED_BLOCKS: usize = 512;
 
+/// Maximum total bytes of received blocks buffered in memory awaiting
+/// validation. Late-chain mainnet blocks average ~2 MB on the wire (~2.7 MiB
+/// decoded on the Rust heap), so 512 blocks without a byte cap held
+/// ~1.4–1.7 GiB. 256 MiB keeps ~95–128 late-chain blocks buffered ahead of
+/// validation while bounding anonymous memory on an 8 GiB machine.
+pub const MAX_RECEIVED_BLOCK_BYTES: usize = 256 * 1024 * 1024;
+
+/// Headroom of one maximum serialized witness block (4 MiB) so
+/// `assign_requests` stops issuing new `getdata` before incoming responses have
+/// to be shed at [`MAX_RECEIVED_BLOCK_BYTES`].
+const MAX_SINGLE_BLOCK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum requests allowed through backpressure when the front validation
+/// block itself is neither buffered nor in flight.
+const BACKPRESSURE_BYPASS_REQUESTS: usize = 4;
+
+/// Estimate the in-memory footprint of a decoded [`Block`] without allocating.
+/// Takes the larger of the Rust `Vec` heap capacities and the wire byte size.
+fn estimated_block_bytes(block: &Block) -> usize {
+    use rustoshi_primitives::{Encodable, Transaction, TxIn, TxOut};
+    use std::mem::size_of;
+
+    let mut heap = size_of::<Block>()
+        + block
+            .transactions
+            .capacity()
+            .saturating_mul(size_of::<Transaction>());
+    for tx in &block.transactions {
+        heap = heap
+            .saturating_add(tx.inputs.capacity().saturating_mul(size_of::<TxIn>()))
+            .saturating_add(tx.outputs.capacity().saturating_mul(size_of::<TxOut>()));
+        for txin in &tx.inputs {
+            heap = heap.saturating_add(txin.script_sig.capacity()).saturating_add(
+                txin.witness
+                    .capacity()
+                    .saturating_mul(size_of::<Vec<u8>>()),
+            );
+            for item in &txin.witness {
+                heap = heap.saturating_add(item.capacity());
+            }
+        }
+        for txout in &tx.outputs {
+            heap = heap.saturating_add(txout.script_pubkey.capacity());
+        }
+    }
+    heap.max(block.serialized_size())
+}
+
 /// Cap on buffered bodies nobody asked for: a block whose hash was neither
 /// in flight nor in the validation order when it arrived. Such a body is
 /// kept only so a block that beats its own header (audit RU-5) is not lost.
@@ -170,6 +218,8 @@ pub struct BlockDownloader {
     /// Blocks received but waiting to be processed in order.
     /// Blocks must be connected in order, so out-of-order blocks are buffered.
     received_blocks: HashMap<Hash256, Block>,
+    /// Total estimated in-memory bytes across all entries in `received_blocks`.
+    received_block_bytes: usize,
     /// Hashes in download-order, used to process blocks sequentially.
     pending_hashes: VecDeque<Hash256>,
     /// Set of hashes in pending_hashes for O(1) dedup lookups.
@@ -490,6 +540,7 @@ impl BlockDownloader {
             validated_tip_height,
             best_header_height,
             received_blocks: HashMap::new(),
+            received_block_bytes: 0,
             pending_hashes: VecDeque::new(),
             pending_set: std::collections::HashSet::new(),
             max_per_peer: per_peer.clamp(1, MAX_BLOCKS_IN_FLIGHT),
@@ -568,7 +619,7 @@ impl BlockDownloader {
         self.download_queue.clear();
         self.pending_hashes.clear();
         self.pending_set.clear();
-        self.received_blocks.clear();
+        self.clear_received_blocks();
         self.unsolicited.clear();
         for (_, f) in self.in_flight.drain() {
             if let Some(state) = self.peer_states.get_mut(&f.peer) {
@@ -580,6 +631,43 @@ impl BlockDownloader {
         self.pending_refill.clear();
         self.validated_tip_height = tip;
         self.best_header_height = tip;
+    }
+
+    fn insert_received_block(&mut self, hash: Hash256, block: Block) {
+        let bytes = estimated_block_bytes(&block);
+        if let Some(prev) = self.received_blocks.insert(hash, block) {
+            self.received_block_bytes = self
+                .received_block_bytes
+                .saturating_sub(estimated_block_bytes(&prev));
+        }
+        self.received_block_bytes = self.received_block_bytes.saturating_add(bytes);
+    }
+
+    fn remove_received_block(&mut self, hash: &Hash256) -> Option<Block> {
+        let removed = self.received_blocks.remove(hash);
+        if let Some(ref blk) = removed {
+            self.received_block_bytes = self
+                .received_block_bytes
+                .saturating_sub(estimated_block_bytes(blk));
+        }
+        removed
+    }
+
+    fn clear_received_blocks(&mut self) {
+        self.received_blocks.clear();
+        self.received_block_bytes = 0;
+    }
+
+    fn requeue_download_sorted(&mut self, hash: Hash256, height: u32) {
+        if self.download_queue.iter().any(|(h, _)| *h == hash) {
+            return;
+        }
+        let pos = self
+            .download_queue
+            .iter()
+            .position(|(_, ht)| *ht > height)
+            .unwrap_or(self.download_queue.len());
+        self.download_queue.insert(pos, (hash, height));
     }
 
     /// Record that `peer` announced `blocks` (a new-tip announcement), so
@@ -622,6 +710,11 @@ impl BlockDownloader {
         self.received_blocks.len()
     }
 
+    /// Estimated in-memory bytes held across buffered `received_blocks`.
+    pub fn received_block_bytes(&self) -> usize {
+        self.received_block_bytes
+    }
+
     /// Number of buffered bodies that were unsolicited on arrival.
     pub fn unsolicited_blocks_count(&self) -> usize {
         self.unsolicited.len()
@@ -661,7 +754,7 @@ impl BlockDownloader {
             .collect();
         for h in theirs {
             self.unsolicited.remove(&h);
-            self.received_blocks.remove(&h);
+            self.remove_received_block(&h);
             self.block_source.remove(&h);
         }
 
@@ -705,12 +798,18 @@ impl BlockDownloader {
             return requests;
         }
 
-        // Backpressure: don't request more blocks if the received buffer is full.
+        // Backpressure: don't request more blocks if the received buffer is full
+        // (by block count or by total buffered bytes).
         // This prevents unbounded memory growth when validation is slower than download.
         // Exception: if the next block we need for validation is NOT in received_blocks
         // and NOT in_flight, we MUST bypass backpressure to fetch it — otherwise
         // the buffer can never drain and we deadlock.
-        if self.received_blocks.len() >= MAX_RECEIVED_BLOCKS {
+        let over_buffer_cap = self.received_blocks.len() >= MAX_RECEIVED_BLOCKS
+            || self
+                .received_block_bytes
+                .saturating_add(MAX_SINGLE_BLOCK_BYTES)
+                > MAX_RECEIVED_BLOCK_BYTES;
+        if over_buffer_cap {
             let next_needed_available = self
                 .pending_hashes
                 .front()
@@ -725,6 +824,7 @@ impl BlockDownloader {
 
         // Track inventory vectors per peer for batching
         let mut peer_inv_vectors: HashMap<PeerId, Vec<InvVector>> = HashMap::new();
+        let mut assigned_this_call = 0usize;
 
         // Round-robin assign blocks to peers
         let mut peer_idx = 0;
@@ -732,6 +832,19 @@ impl BlockDownloader {
             && self.in_flight.len() < MAX_BLOCKS_IN_FLIGHT
             && !available_peers.is_empty()
         {
+            if over_buffer_cap && assigned_this_call >= BACKPRESSURE_BYPASS_REQUESTS {
+                break;
+            }
+            if over_buffer_cap
+                && assigned_this_call > 0
+                && self
+                    .pending_hashes
+                    .front()
+                    .map(|h| self.in_flight.contains_key(h))
+                    .unwrap_or(false)
+            {
+                break;
+            }
             let (hash, height) = self.download_queue.pop_front().unwrap();
 
             // Don't re-request blocks we already have
@@ -780,6 +893,7 @@ impl BlockDownloader {
                     timeout,
                 },
             );
+            assigned_this_call += 1;
 
             if let Some(state) = self.peer_states.get_mut(&peer_id) {
                 state.blocks_in_flight += 1;
@@ -820,12 +934,40 @@ impl BlockDownloader {
     pub fn block_received(&mut self, peer_id: PeerId, block: Block) -> Option<Hash256> {
         let hash = block.block_hash();
 
+        if self.received_blocks.contains_key(&hash) {
+            if let Some(in_flight) = self.in_flight.remove(&hash) {
+                if let Some(state) = self.peer_states.get_mut(&in_flight.peer) {
+                    state.blocks_in_flight = state.blocks_in_flight.saturating_sub(1);
+                }
+            }
+            return None;
+        }
+
+        let is_front = self.pending_hashes.front() == Some(&hash);
+        let block_bytes = estimated_block_bytes(&block);
+        let over_cap = self.received_blocks.len() >= MAX_RECEIVED_BLOCKS
+            || (!self.received_blocks.is_empty()
+                && self.received_block_bytes.saturating_add(block_bytes)
+                    > MAX_RECEIVED_BLOCK_BYTES);
+
+        if over_cap && !is_front {
+            if let Some(in_flight) = self.in_flight.remove(&hash) {
+                if let Some(state) = self.peer_states.get_mut(&in_flight.peer) {
+                    state.blocks_in_flight = state.blocks_in_flight.saturating_sub(1);
+                }
+                if let Some(state) = self.peer_states.get_mut(&peer_id) {
+                    state.last_block_received = Instant::now();
+                    state.stalling = false;
+                    state.decay_timeout();
+                }
+                self.requeue_download_sorted(in_flight.hash, in_flight.height);
+            }
+            return None;
+        }
+
         let requested = self.in_flight.contains_key(&hash);
         if !requested && !self.pending_set.contains(&hash) {
             // Unsolicited. Never let it grow the buffer without bound.
-            if self.received_blocks.contains_key(&hash) {
-                return None;
-            }
             let from_peer = self.unsolicited.values().filter(|p| **p == peer_id).count();
             if self.unsolicited.len() >= MAX_UNSOLICITED_BLOCKS
                 || from_peer >= MAX_UNSOLICITED_BLOCKS_PER_PEER
@@ -858,7 +1000,7 @@ impl BlockDownloader {
 
         self.timed_out_from.remove(&hash);
         self.announced_by.remove(&hash);
-        self.received_blocks.insert(hash, block);
+        self.insert_received_block(hash, block);
         if self.block_source.len() >= MAX_BLOCK_SOURCES {
             self.block_source.clear();
         }
@@ -893,7 +1035,7 @@ impl BlockDownloader {
         for h in hashes {
             self.pending_set.remove(h);
             self.unsolicited.remove(h);
-            if self.received_blocks.remove(h).is_some() {
+            if self.remove_received_block(h).is_some() {
                 removed += 1;
             }
             if let Some(f) = self.in_flight.remove(h) {
@@ -913,8 +1055,8 @@ impl BlockDownloader {
     /// Blocks must be validated in sequential order because each block's
     /// inputs reference UTXOs created by previous blocks.
     pub fn next_block_to_validate(&mut self) -> Option<Block> {
-        let hash = self.pending_hashes.front()?;
-        if let Some(block) = self.received_blocks.remove(hash) {
+        let hash = *self.pending_hashes.front()?;
+        if let Some(block) = self.remove_received_block(&hash) {
             let h = self.pending_hashes.pop_front().unwrap();
             self.pending_set.remove(&h);
             self.validated_tip_height += 1;
@@ -934,7 +1076,7 @@ impl BlockDownloader {
         if self.pending_set.insert(h) {
             self.pending_hashes.push_front(h);
         }
-        self.received_blocks.insert(h, block);
+        self.insert_received_block(h, block);
         self.validated_tip_height = self.validated_tip_height.saturating_sub(1);
     }
 

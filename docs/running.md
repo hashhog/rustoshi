@@ -146,7 +146,8 @@ The first line of output is `rustoshi: loaded config from <path>`, and `getindex
 
 ```
 <datadir>/.cookie           RPC cookie (__cookie__:<hex>), mode 0600, deleted on shutdown
-<datadir>/<net>/chainstate/ RocksDB: headers, block index, block and undo data, UTXO set, indexes
+<datadir>/<net>/blocks/     flat-file block bodies (blk*.dat) and undo records (rev*.dat)
+<datadir>/<net>/chainstate/ RocksDB: headers, block index + file coordinates, UTXO set, indexes
 <datadir>/<net>/wallets/    one directory per wallet
 <datadir>/<net>/debug.log   log file
 <datadir>/<net>/mempool.dat mempool saved on shutdown and loaded on start
@@ -155,7 +156,7 @@ The first line of output is `rustoshi: loaded config from <path>`, and `getindex
 <datadir>/<net>/rustoshi.pid
 ```
 
-`<net>` is empty for mainnet. Unlike Core, block data is stored inside RocksDB rather than in `blocks/blk*.dat`, and the cookie is written to the base datadir rather than the network subdirectory.
+`<net>` is empty for mainnet. Block bodies and undo records are written to append-only `blocks/blk*.dat` and `blocks/rev*.dat` flat files (with dual-read fallback to legacy RocksDB `blocks`/`undo` column families for older datadirs), and the cookie is written to the base datadir rather than the network subdirectory.
 
 ## Resources
 

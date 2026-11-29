@@ -29,7 +29,7 @@ rustoshi is a Cargo workspace: one binary crate and seven library crates. Each l
 
 ## Storage
 
-All chain data lives in one RocksDB database at `<netdir>/chainstate/`. Column families separate headers, the block index, the height index, block bodies, undo data, the UTXO set, metadata and each optional index. Block bodies are stored in RocksDB rather than in Core-style `blk*.dat` files; the code that reads `blk*.dat` is used only by `--import-blocks`.
+Chain indexes and the UTXO set live in one RocksDB database at `<netdir>/chainstate/`, with column families separating headers, the block index (including flat-file coordinates), the height index, the UTXO set, metadata, legacy block/undo fallback column families, and each optional index. Block bodies and undo records are written once to append-only `blk*.dat` and `rev*.dat` flat files under `<netdir>/blocks/` (`fdatasync`ed before the tip batch commits), while `--prune` unlinks old `blk*.dat` and `rev*.dat` files below the retention floor. Existing datadirs with legacy `CF_BLOCKS` / `CF_UNDO` rows continue to read seamlessly via fallback when flat-file coordinates are absent.
 
 Above RocksDB sits a coins cache sized by `--dbcache`. New and spent coins are tracked in memory with dirty/fresh flags and flushed in a single write batch together with the new tip, so a crash leaves the UTXO set and the tip pointer consistent with each other.
 

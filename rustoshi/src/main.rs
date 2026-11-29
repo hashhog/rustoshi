@@ -642,7 +642,6 @@ async fn serve_queued_getdata(
     queue: &mut rustoshi_network::GetDataQueue,
     peer_id: rustoshi_network::PeerId,
     block_store: &BlockStore<'_>,
-    pending_blocks: &[(Hash256, rustoshi_primitives::Block, rustoshi_storage::block_store::UndoData)],
     rpc_state: &RwLock<RpcState>,
     peer_state: &RwLock<PeerState>,
 ) {
@@ -663,22 +662,10 @@ async fn serve_queued_getdata(
             // a cmpctblock, anything else with the full block
             // (ProcessGetBlockData, IsMsgCmpctBlk arm).
             InvType::MsgBlock | InvType::MsgWitnessBlock | InvType::MsgCmpctBlock => {
-                // Look up block from storage and send it. A block
-                // connected since the last durable flush lives only
-                // in `pending_blocks` until the atomic batch lands;
-                // it is already our tip and already announced
-                // (announce_connected_tip), so a peer WILL ask for
-                // it — serve it from there instead of dropping the
-                // request (Core writes the body before ConnectTip,
-                // so it never has this gap).
-                let found = match block_store.get_block(&item.hash) {
-                    Ok(Some(block)) => Some(block),
-                    _ => pending_blocks
-                        .iter()
-                        .rev()
-                        .find(|(h, _, _)| *h == item.hash)
-                        .map(|(_, b, _)| b.clone()),
-                };
+                // Connected blocks write their body to blk*.dat before advancing
+                // or announcing the tip, matching Bitcoin Core's SaveBlockToDisk
+                // ordering, so `block_store.get_block` resolves immediately.
+                let found = block_store.get_block(&item.hash).ok().flatten();
                 match found {
                     Some(block) => {
                         tracing::debug!(
@@ -2925,11 +2912,6 @@ async fn adopt_rpc_chain_writes<'s>(
     chain_state: &RwLock<ChainState>,
     utxo_view: &mut rustoshi_storage::BlockStoreUtxoView<'s>,
     dbcache_bytes: usize,
-    pending_blocks: &mut Vec<(
-        Hash256,
-        rustoshi_primitives::Block,
-        rustoshi_storage::block_store::UndoData,
-    )>,
     blocks_since_flush: &mut u32,
     header_sync: &mut HeaderSync,
     block_downloader: &mut BlockDownloader,
@@ -2961,16 +2943,15 @@ async fn adopt_rpc_chain_writes<'s>(
     let tip_moved = (new_hash, new_height) != (old_hash, old_height);
 
     if tip_moved || !invalidated.is_empty() {
-        if !pending_blocks.is_empty() {
+        if *blocks_since_flush > 0 {
             // Cannot happen: a writer needs the coins DB at the published
             // tip, which the loop reaches only by flushing these. Say so
             // loudly rather than write them over the writer's chainstate.
             tracing::error!(
                 "chain lock: {} unflushed connected block(s) in the sync loop while an RPC \
-                 writer moved the chainstate; discarding them (they are re-downloaded)",
-                pending_blocks.len()
+                 writer moved the chainstate; discarding cached coins",
+                *blocks_since_flush
             );
-            pending_blocks.clear();
         }
         *blocks_since_flush = 0;
         chain_state.write().await.set_tip(new_hash, new_height);
@@ -4381,6 +4362,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     // the prior runtime behavior.
     let (block_cache_bytes, dbcache_bytes) = split_dbcache(cli.dbcache);
     let db = Arc::new(ChainDb::open_optimized(&db_path, block_cache_bytes)?);
+    db.set_network_magic(&params.network_magic);
     let block_store = BlockStore::new(&db);
 
     tracing::info!(
@@ -5787,19 +5769,12 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     // retention prune deletes only blocks strictly below the floor, which
     // are already buried far deeper than any reorg can reach.
     //
-    // `REORG_RETENTION_BLOCKS` is now a module-level const (single source of
-    // truth shared with the prune planner + its regression test).
-    // Block bodies + undo accumulated since the last durable flush, in
-    // ascending height order: `(block_hash, block, undo)`. Drained into the
-    // flush batch when `flush_with_tip_and_blocks` fires. Bounded by the
-    // flush cadence (≤ UTXO_FLUSH_INTERVAL_BLOCKS entries); the bodies it
-    // holds are the same blocks the UTXO cache already covers, so it adds no
-    // unbounded memory beyond what the connect loop already buffers.
-    let mut pending_blocks: Vec<(
-        Hash256,
-        rustoshi_primitives::Block,
-        rustoshi_storage::block_store::UndoData,
-    )> = Vec::new();
+    // `REORG_RETENTION_BLOCKS` is a module-level const (single source of
+    // truth shared with the prune planner + its regression test). Block bodies
+    // and undo records are written once per connected block directly to
+    // append-only `blk*.dat` / `rev*.dat` flat files (`fdatasync`ed inside
+    // `try_write_batch` before `META_BEST_BLOCK_HASH` commits), so no cloned
+    // `Block` or `UndoData` structs are buffered in RAM between flushes.
 
     // ============================================================
     // MAIN EVENT LOOP
@@ -5995,7 +5970,6 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                         &mut getdata_queue,
                         peer,
                         &block_store,
-                        &pending_blocks,
                         &rpc_state,
                         &peer_state,
                     )
@@ -6006,8 +5980,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 // ============================================================
                 //
                 // Serviced HERE, at the top of the tick and before any block is
-                // connected, because this is a point where `utxo_view`,
-                // `pending_blocks` and `chain_state` are mutually consistent:
+                // connected, because this is a point where `utxo_view`
+                // and `chain_state` are mutually consistent:
                 // no connect is half-done and no lock is held. The 100 ms tick
                 // bounds the latency an RPC caller sees.
                 //
@@ -6043,7 +6017,6 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                         &chain_state,
                         &mut utxo_view,
                         dbcache_bytes,
-                        &mut pending_blocks,
                         &mut blocks_since_flush,
                         &mut header_sync,
                         &mut block_downloader,
@@ -6073,7 +6046,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                         }
                     }
                     let entries = utxo_view.cache_len();
-                    let had_work = entries > 0 || !pending_blocks.is_empty();
+                    let had_work = entries > 0 || blocks_since_flush > 0;
                     // Nothing buffered: the coins DB already holds everything
                     // this loop connected, so there is nothing to write -- and
                     // rewriting the tip pointer could only clobber one that the
@@ -6093,7 +6066,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                         let flush_res = utxo_view.flush_with_tip_and_blocks(
                             &tip_hash,
                             tip_height,
-                            &pending_blocks,
+                            &[],
                             &[],
                             None,
                         );
@@ -6103,16 +6076,14 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                                 if had_work {
                                     tracing::info!(
                                         "force-flush (RPC request): {} entries + {} blocks committed atomically with tip {} at height {}",
-                                        entries, pending_blocks.len(), tip_hash, tip_height
+                                        entries, blocks_since_flush, tip_hash, tip_height
                                     );
                                 }
-                                pending_blocks.clear();
                                 blocks_since_flush = 0;
                                 last_flush_instant = std::time::Instant::now();
                             }
                             Err(e) => {
-                                // Do NOT clear `pending_blocks` / reset the flush
-                                // accounting — the scheduled path retries.
+                                // Do NOT reset the flush accounting — the scheduled path retries.
                                 tracing::error!("force-flush (RPC request) failed: {}", e);
                             }
                         }
@@ -6148,7 +6119,6 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                         &chain_state,
                         &mut utxo_view,
                         dbcache_bytes,
-                        &mut pending_blocks,
                         &mut blocks_since_flush,
                         &mut header_sync,
                         &mut block_downloader,
@@ -6417,6 +6387,29 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                     }
 
                     if let Some(undo) = connected_undo {
+                        // Write block body and undo record once to append-only
+                        // blk*.dat / rev*.dat flat files (`fdatasync`ed before
+                        // any tip batch commits) so no Block/UndoData clones sit
+                        // in RAM between flushes.
+                        if let Err(e) = block_store.put_block_at_height(&block_hash, &block, height) {
+                            tracing::error!("Failed to write flat-file block at height {}: {}", height, e);
+                            rustoshi_consensus::fatal::abort_node(&format!(
+                                "flat-file block write failed at height {}: {}",
+                                height, e
+                            ));
+                            break;
+                        }
+                        let storage_undo = connect_undo_to_storage(&undo);
+                        if let Err(e) = block_store.put_undo(&block_hash, &storage_undo) {
+                            tracing::error!("Failed to write flat-file undo at height {}: {}", height, e);
+                            rustoshi_consensus::fatal::abort_node(&format!(
+                                "flat-file undo write failed at height {}: {}",
+                                height, e
+                            ));
+                            break;
+                        }
+                        drop(storage_undo);
+
                         // Store block index entry so getblockheader returns height/nTx/chainwork.
                         {
                             let prev_work = if block.header.prev_block_hash != Hash256::ZERO {
@@ -6433,6 +6426,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                             let mut status = BlockStatus::new();
                             status.set(BlockStatus::VALID_SCRIPTS);
                             status.set(BlockStatus::HAVE_DATA);
+                            if height > 0 {
+                                status.set(BlockStatus::HAVE_UNDO);
+                            }
                             let idx_entry = BlockIndexEntry {
                                 height,
                                 status,
@@ -6480,18 +6476,6 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                             height,
                             block_hash,
                         );
-
-                        // Unit B (DEPLOY-BLOCKING): accumulate the block body +
-                        // undo so they flip to disk in the SAME atomic batch as
-                        // the UTXO + tip pointer below. Without persisting these,
-                        // a reorg arriving over P2P fails at "missing undo data
-                        // for disconnect" (the live connect path used to write
-                        // only header + index). Ascending height order.
-                        pending_blocks.push((
-                            block_hash,
-                            block.clone(),
-                            connect_undo_to_storage(&undo),
-                        ));
 
                         // Durability: advance the persisted tip pointer ONLY
                         // as part of an atomic UTXO flush, never as a separate
@@ -6580,26 +6564,24 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                             match utxo_view.flush_with_tip_and_blocks(
                                 &block_hash,
                                 height,
-                                &pending_blocks,
+                                &[],
                                 &prune_plan.targets,
                                 prune_plan.new_watermark,
                             ) {
                                 Ok(()) => {
                                     tracing::info!(
                                         "UTXO+tip+{}blk flushed atomically: {} entries, ~{} MiB at height {} (state={:?}, blocks={}, age={}s, pruned={}, wm={:?})",
-                                        pending_blocks.len(), entries, cache_mb, height, cache_state,
+                                        blocks_since_flush, entries, cache_mb, height, cache_state,
                                         blocks_since_flush, time_since_flush.as_secs(),
                                         prune_plan.targets.len(), prune_plan.new_watermark,
                                     );
-                                    pending_blocks.clear();
                                     blocks_since_flush = 0;
                                     last_flush_instant = std::time::Instant::now();
                                 }
                                 Err(e) => {
-                                    // Do NOT reset blocks_since_flush or drain
-                                    // pending_blocks — retry on the next block
-                                    // so a transient I/O error cannot strand the
-                                    // tip behind (or lose un-persisted bodies).
+                                    // Do NOT reset blocks_since_flush — retry
+                                    // on the next block so a transient I/O error
+                                    // cannot strand the tip behind.
                                     tracing::error!("UTXO+tip+blocks atomic flush failed: {}", e);
                                 }
                             }
@@ -7641,7 +7623,6 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                                         &chain_state,
                                         &mut utxo_view,
                                         dbcache_bytes,
-                                        &mut pending_blocks,
                                         &mut blocks_since_flush,
                                         &mut header_sync,
                                         &mut block_downloader,
@@ -7928,7 +7909,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                                         // Coins-DB writes only under the RpcState
                                         // write lock (audit RU-2).
                                         let pre_reorg_guard = rpc_state.write().await;
-                                        if !pending_blocks.is_empty() {
+                                        if blocks_since_flush > 0 {
                                             let (prev_view_tip, prev_view_h) = {
                                                 let cs = chain_state.read().await;
                                                 (cs.tip_hash(), cs.tip_height())
@@ -7936,7 +7917,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                                             if let Err(e) = utxo_view.flush_with_tip_and_blocks(
                                                 &prev_view_tip,
                                                 prev_view_h,
-                                                &pending_blocks,
+                                                &[],
                                                 &[],
                                                 None,
                                             ) {
@@ -7944,7 +7925,6 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                                                     "Unit C: pre-reorg flush failed: {}", e
                                                 );
                                             } else {
-                                                pending_blocks.clear();
                                                 blocks_since_flush = 0;
                                                 last_flush_instant = std::time::Instant::now();
                                             }
@@ -8106,6 +8086,29 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                                     }
 
                                     if let Some(undo) = connected_undo {
+                                        // Write block body and undo record once to append-only
+                                        // blk*.dat / rev*.dat flat files (`fdatasync`ed before
+                                        // any tip batch commits) so no Block/UndoData clones sit
+                                        // in RAM between flushes.
+                                        if let Err(e) = block_store.put_block_at_height(&block_hash, &block, height) {
+                                            tracing::error!("Failed to write flat-file block at height {}: {}", height, e);
+                                            rustoshi_consensus::fatal::abort_node(&format!(
+                                                "flat-file block write failed at height {}: {}",
+                                                height, e
+                                            ));
+                                            break;
+                                        }
+                                        let storage_undo = connect_undo_to_storage(&undo);
+                                        if let Err(e) = block_store.put_undo(&block_hash, &storage_undo) {
+                                            tracing::error!("Failed to write flat-file undo at height {}: {}", height, e);
+                                            rustoshi_consensus::fatal::abort_node(&format!(
+                                                "flat-file undo write failed at height {}: {}",
+                                                height, e
+                                            ));
+                                            break;
+                                        }
+                                        drop(storage_undo);
+
                                         // Store block index entry so getblockheader returns height/nTx/chainwork.
                                         {
                                             let prev_work = if block.header.prev_block_hash != Hash256::ZERO {
@@ -8122,6 +8125,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                                             let mut status = BlockStatus::new();
                                             status.set(BlockStatus::VALID_SCRIPTS);
                                             status.set(BlockStatus::HAVE_DATA);
+                                            if height > 0 {
+                                                status.set(BlockStatus::HAVE_UNDO);
+                                            }
                                             let idx_entry = BlockIndexEntry {
                                                 height,
                                                 status,
@@ -8173,19 +8179,6 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                                             height,
                                             block_hash,
                                         );
-
-                                        // Unit B (DEPLOY-BLOCKING): accumulate
-                                        // body + undo so they flip to disk in the
-                                        // SAME atomic batch as the UTXO + tip
-                                        // pointer below — the precondition for a
-                                        // P2P-delivered reorg to be able to
-                                        // disconnect these blocks. Ascending
-                                        // height order.
-                                        pending_blocks.push((
-                                            block_hash,
-                                            block.clone(),
-                                            connect_undo_to_storage(&undo),
-                                        ));
 
                                         // Durability: advance the persisted tip
                                         // pointer ONLY as part of an atomic UTXO
@@ -8270,25 +8263,22 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                                             match utxo_view.flush_with_tip_and_blocks(
                                                 &block_hash,
                                                 height,
-                                                &pending_blocks,
+                                                &[],
                                                 &prune_plan.targets,
                                                 prune_plan.new_watermark,
                                             ) {
                                                 Ok(()) => {
                                                     tracing::info!(
                                                         "UTXO+tip+{}blk flushed atomically: {} entries, ~{} MiB at height {} (state={:?}, blocks={}, age={}s, pruned={}, wm={:?})",
-                                                        pending_blocks.len(), entries, cache_mb, height, cache_state,
+                                                        blocks_since_flush, entries, cache_mb, height, cache_state,
                                                         blocks_since_flush, time_since_flush.as_secs(),
                                                         prune_plan.targets.len(), prune_plan.new_watermark,
                                                     );
-                                                    pending_blocks.clear();
                                                     blocks_since_flush = 0;
                                                     last_flush_instant = std::time::Instant::now();
                                                 }
                                                 Err(e) => {
-                                                    // Do NOT reset the counter or
-                                                    // drain pending_blocks — retry
-                                                    // on the next block.
+                                                    // Do NOT reset the counter — retry on the next block.
                                                     tracing::error!("UTXO+tip+blocks atomic flush failed: {}", e);
                                                 }
                                             }
@@ -8881,7 +8871,6 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                                     &mut getdata_queue,
                                     peer_id,
                                     &block_store,
-                                    &pending_blocks,
                                     &rpc_state,
                                     &peer_state,
                                 )
@@ -10077,13 +10066,44 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                             |h| block_store.get_hash_by_height(h).ok().flatten(),
                             |hash| block_store.has_block(hash).unwrap_or(false),
                         );
+                        let mut replayed_local = 0u32;
+                        if gap.already_stored > 0 && !block_downloader.has_next_block() {
+                            // After an uncommitted crash, flat files may already hold
+                            // pre-written active-chain blocks above the last committed
+                            // UTXO+tip batch. Enqueue and load the contiguous stored
+                            // prefix first so it connects in chain order before any
+                            // network gap-fill requests.
+                            let to = std::cmp::min(best_header, tip.saturating_add(32));
+                            for h in (tip + 1)..=to {
+                                let Some(hash) = block_store.get_hash_by_height(h).ok().flatten() else {
+                                    break;
+                                };
+                                if block_downloader.is_in_received(&hash) {
+                                    block_downloader.enqueue_blocks(vec![(hash, h)]);
+                                    continue;
+                                }
+                                let Some(blk) = block_store.get_block(&hash).ok().flatten() else {
+                                    break;
+                                };
+                                block_downloader.enqueue_blocks(vec![(hash, h)]);
+                                let _ = block_downloader.block_received(rustoshi_network::PeerId(0), blk);
+                                let _ = block_downloader.take_refill_requests();
+                                replayed_local += 1;
+                            }
+                            if replayed_local > 0 {
+                                tracing::info!(
+                                    "Gap fill: loaded {} pre-stored flat-file block(s) above tip {} for local replay",
+                                    replayed_local, tip
+                                );
+                            }
+                        }
                         if !gap.to_request.is_empty() {
                             tracing::warn!(
                                 "Gap fill: {} block(s) missing above validated tip {} (best header {}) — re-enqueueing",
                                 gap.to_request.len(), tip, best_header
                             );
                             block_downloader.enqueue_blocks(gap.to_request);
-                        } else if gap.already_stored > 0 {
+                        } else if gap.already_stored > 0 && replayed_local == 0 {
                             // On the header chain, behind it, and every body in
                             // the window is already on disk. Downloading cannot
                             // help — the connect side is not consuming them.
@@ -10421,7 +10441,6 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             &chain_state,
             &mut utxo_view,
             dbcache_bytes,
-            &mut pending_blocks,
             &mut blocks_since_flush,
             &mut header_sync,
             &mut block_downloader,
@@ -10480,29 +10499,23 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         let skip_flush = rustoshi_consensus::fatal::is_aborted();
         if skip_flush {
             tracing::error!(
-                "shutdown flush SKIPPED: AbortNode latched ({}); {} cached UTXO entries + {} \
-                 un-persisted blocks discarded, restart resumes from the last durable tip",
+                "shutdown flush SKIPPED: AbortNode latched ({}); {} cached UTXO entries ({} \
+                 blocks since flush) discarded, restart resumes from the last durable tip",
                 rustoshi_consensus::fatal::abort_reason().unwrap_or_default(),
                 entries,
-                pending_blocks.len()
+                blocks_since_flush
             );
         }
-        // Unit B: the connect loop may hold un-persisted block bodies + undo
-        // in `pending_blocks` (connected since the last flush boundary).
-        // Persist them in the SAME atomic batch as the final UTXO + tip
-        // flush so a clean shutdown leaves the reorg-retention window intact
-        // for these tip blocks (otherwise a P2P reorg right after restart
-        // could not disconnect them). No retention prune on shutdown — keep
-        // the exit path minimal; the next connect-loop flush prunes (and
-        // `None` leaves the prune watermark untouched so the contiguous
-        // sweep resumes correctly on restart).
+        // Final atomic UTXO + tip flush on clean shutdown (`blk*.dat` and
+        // `rev*.dat` are `fdatasync`ed inside `try_write_batch` before the tip
+        // commits). No retention prune on shutdown — keep the exit path minimal.
         match if skip_flush {
             Ok(())
         } else {
             utxo_view.flush_with_tip_and_blocks(
                 &tip_hash,
                 tip_height,
-                &pending_blocks,
+                &[],
                 &[],
                 None,
             )
@@ -10511,9 +10524,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             Ok(()) => {
                 tracing::info!(
                     "UTXO+tip+{}blk flushed atomically on shutdown: {} entries, ~{} MiB, tip {} at height {}",
-                    pending_blocks.len(), entries, mem_mb, tip_hash, tip_height
+                    blocks_since_flush, entries, mem_mb, tip_hash, tip_height
                 );
-                pending_blocks.clear();
             }
             Err(e) => tracing::error!("Failed to flush UTXO+tip+blocks on shutdown: {}", e),
         }

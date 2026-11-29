@@ -65,7 +65,7 @@ pub use block_store::{
 pub use blockstore::{
     BlockFileInfo, BlockFileLocation, FlatBlockStore, FlatFilePos, FlatFileSeq, PruneConfig,
     BLOCKFILE_CHUNK_SIZE, MAX_BLOCKFILE_SIZE, MIN_BLOCKS_TO_KEEP, MIN_DISK_SPACE_FOR_BLOCK_FILES,
-    MIN_PRUNE_TARGET_MIB, STORAGE_HEADER_BYTES, UNDOFILE_CHUNK_SIZE,
+    MIN_PRUNE_TARGET_MIB, STORAGE_HEADER_BYTES, UNDOFILE_CHUNK_SIZE, UNDO_CHECKSUM_BYTES,
 };
 pub use seq_lock_ctx::StoreSeqLockCtx;
 pub use index_tip::{index_tip_advances, IndexTip, OptionalIndex, META_INDEX_TIP_BLOCKFILTER, META_INDEX_TIP_TX};

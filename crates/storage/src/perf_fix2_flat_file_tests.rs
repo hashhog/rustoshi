@@ -147,6 +147,48 @@ fn flat_file_block_and_undo_roundtrip_without_rocksdb_payloads() {
         store.get_undo(&hash).unwrap().expect("undo present").spent_coins,
         undo.spent_coins
     );
+
+    // Consensus-safety check: corrupting a byte in rev00000.dat must be caught
+    // by the trailing 32-byte sha256d checksum rather than returning a silently
+    // corrupted spent coin to disconnect_block.
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = OpenOptions::new().read(true).write(true).open(&rev0).unwrap();
+        f.seek(SeekFrom::Start(12)).unwrap();
+        let mut orig = [0u8; 1];
+        f.read_exact(&mut orig).unwrap();
+        f.seek(SeekFrom::Start(12)).unwrap();
+        f.write_all(&[orig[0] ^ 0xff]).unwrap();
+        let err = store.get_undo(&hash).expect_err("corrupted rev00000.dat must fail checksum");
+        assert!(
+            matches!(err, crate::db::StorageError::Corruption(_)),
+            "expected Corruption on rev00000.dat bit-flip, got {err:?}"
+        );
+        f.seek(SeekFrom::Start(12)).unwrap();
+        f.write_all(&orig).unwrap();
+    }
+    assert_eq!(
+        store.get_undo(&hash).unwrap().expect("restored undo").spent_coins,
+        undo.spent_coins
+    );
+
+    // Consensus-safety check 2: if a mutated copy sharing the same header hash
+    // was written first, a subsequent `put_block` of the honest body MUST
+    // repoint the coordinate to the honest payload rather than treating the
+    // existing coordinate as an idempotent duplicate.
+    let honest = make_sized_block(2, Hash256([0x22; 32]), 128, 0xB2);
+    let shared_hash = honest.block_hash();
+    let mut mutated = honest.clone();
+    mutated.transactions.push(honest.transactions[0].clone()); // merkle mismatch, same header hash!
+    assert_eq!(mutated.block_hash(), shared_hash);
+    store.put_block(&shared_hash, &mutated).unwrap();
+    assert_eq!(store.get_block(&shared_hash).unwrap().unwrap().transactions.len(), 2);
+    store.put_block(&shared_hash, &honest).unwrap();
+    assert_eq!(
+        store.get_block(&shared_hash).unwrap(),
+        Some(honest),
+        "honest block must overwrite mutated payload sharing the same header hash"
+    );
 }
 
 /// 2. `stage_tip_and_blocks` `WriteBatch` byte size over N blocks must NOT
