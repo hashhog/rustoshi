@@ -164,6 +164,108 @@ pub(crate) mod test_read_counter {
     }
 }
 
+/// Thread-local fault injection and ordering trace for `FlatBlockStore::flush`
+/// (`sync_data`) vs RocksDB `WriteBatch` commits (`try_write_batch` and
+/// `raw_write_internal`). Inert unless armed on the current test thread.
+#[cfg(test)]
+pub(crate) mod flat_sync_test_hook {
+    use std::cell::RefCell;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum FlatSyncEvent {
+        SyncData {
+            is_blk: bool,
+            file_num: i32,
+            ok: bool,
+        },
+        DbWriteBatch,
+    }
+
+    #[derive(Default)]
+    struct State {
+        recording: bool,
+        call_index: u32,
+        fail_calls: Vec<u32>,
+        events: Vec<FlatSyncEvent>,
+    }
+
+    thread_local! {
+        static STATE: RefCell<State> = RefCell::new(State::default());
+    }
+
+    pub(crate) fn arm(fail_on_1based_calls: &[u32]) {
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            st.recording = true;
+            st.call_index = 0;
+            st.fail_calls = fail_on_1based_calls.to_vec();
+            st.events.clear();
+        });
+    }
+
+    pub(crate) fn reset() {
+        STATE.with(|s| {
+            *s.borrow_mut() = State::default();
+        });
+    }
+
+    pub(crate) fn take_events() -> Vec<FlatSyncEvent> {
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            std::mem::take(&mut st.events)
+        })
+    }
+
+    pub(crate) fn sync_file_data(
+        file: &std::fs::File,
+        is_blk: bool,
+        file_num: i32,
+    ) -> std::io::Result<()> {
+        let should_fail = STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if !st.recording {
+                return None;
+            }
+            st.call_index += 1;
+            let idx = st.call_index;
+            Some(st.fail_calls.contains(&idx))
+        });
+        match should_fail {
+            None => file.sync_data(),
+            Some(true) => {
+                STATE.with(|s| {
+                    s.borrow_mut().events.push(FlatSyncEvent::SyncData {
+                        is_blk,
+                        file_num,
+                        ok: false,
+                    });
+                });
+                Err(std::io::Error::other("injected flat-file sync_data error"))
+            }
+            Some(false) => {
+                let res = file.sync_data();
+                STATE.with(|s| {
+                    s.borrow_mut().events.push(FlatSyncEvent::SyncData {
+                        is_blk,
+                        file_num,
+                        ok: res.is_ok(),
+                    });
+                });
+                res
+            }
+        }
+    }
+
+    pub(crate) fn record_db_write() {
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if st.recording {
+                st.events.push(FlatSyncEvent::DbWriteBatch);
+            }
+        });
+    }
+}
+
 /// Test gate: a compaction filter blocks in `block_in_filter` until
 /// `release`, so close's join of that compaction is observable.
 #[cfg(test)]
@@ -579,6 +681,8 @@ impl ChainDb {
         if take_fault(&self.faults.writes) {
             return Err(self.write_failed("put_cf", injected_fault("put_cf")));
         }
+        #[cfg(test)]
+        flat_sync_test_hook::record_db_write();
         self.db
             .write(batch)
             .map_err(|e| self.write_failed("put_cf", e.into()))?;
@@ -643,6 +747,8 @@ impl ChainDb {
         // Durability invariant: every dirty blk*.dat / rev*.dat write MUST hit
         // stable storage before any RocksDB batch that may advance best_block_hash.
         self.flush_flat_files()?;
+        #[cfg(test)]
+        flat_sync_test_hook::record_db_write();
         self.db.write(batch)?;
         if let Ok(mut fs) = self.flat_store.lock() {
             fs.clear_staged_locations();

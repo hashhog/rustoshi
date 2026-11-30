@@ -913,32 +913,46 @@ impl FlatBlockStore {
             .sum()
     }
 
+    fn sync_file_data(file: &File, is_blk: bool, file_num: i32) -> Result<(), StorageError> {
+        #[cfg(test)]
+        {
+            Ok(crate::db::flat_sync_test_hook::sync_file_data(
+                file, is_blk, file_num,
+            )?)
+        }
+        #[cfg(not(test))]
+        {
+            let _ = (is_blk, file_num);
+            Ok(file.sync_data()?)
+        }
+    }
+
     /// Flush all pending `blk*.dat` and `rev*.dat` writes to disk via `fdatasync`.
     pub fn flush(&mut self) -> Result<(), StorageError> {
         let dirty_blk = std::mem::take(&mut self.dirty_blk_files);
         for file_num in dirty_blk {
             if let Some((open_num, ref f)) = self.write_blk_handle {
                 if open_num == file_num {
-                    f.sync_data()?;
+                    Self::sync_file_data(f, true, file_num)?;
                     continue;
                 }
             }
             if self.block_files.exists(file_num) {
                 let f = self.block_files.open(&FlatFilePos::new(file_num, 0), false)?;
-                f.sync_data()?;
+                Self::sync_file_data(&f, true, file_num)?;
             }
         }
         let dirty_rev = std::mem::take(&mut self.dirty_rev_files);
         for file_num in dirty_rev {
             if let Some((open_num, ref f)) = self.write_rev_handle {
                 if open_num == file_num {
-                    f.sync_data()?;
+                    Self::sync_file_data(f, false, file_num)?;
                     continue;
                 }
             }
             if self.undo_files.exists(file_num) {
                 let f = self.undo_files.open(&FlatFilePos::new(file_num, 0), false)?;
-                f.sync_data()?;
+                Self::sync_file_data(&f, false, file_num)?;
             }
         }
         Ok(())
