@@ -266,13 +266,11 @@ struct Cli {
     #[arg(long)]
     prune: Option<u64>,
 
-    /// Total UTXO cache budget in MiB. Mirrors Bitcoin Core's `-dbcache`, but
-    /// split blockbrew-style (`split_dbcache`): 80% to the in-memory coins
-    /// cache held in front of the on-disk chainstate, 20% to the RocksDB shared
-    /// block cache (which, unlike Core's leveldb, serves hot UTXO reads). A
-    /// larger budget is the single highest-leverage IBD speedup — coins created
-    /// and spent within the cache window never touch disk, old-coin spends hit
-    /// RAM, and the bigger block cache cuts SST index/filter/data misses. The
+    /// Total UTXO cache budget in MiB. Mirrors Bitcoin Core's `-dbcache`, split
+    /// (`split_dbcache`) between the in-memory coins cache (80% above 1500 MiB)
+    /// and the RocksDB shared block cache (20% above 1500 MiB, with a 300 MiB
+    /// floor capped at 2/3 of total when lowered so `--dbcache=450` gives
+    /// 300 MiB block + 150 MiB coins without SST metadata thrashing). The
     /// default (2560 MiB) splits to 2048 coins + 512 block, preserving prior
     /// runtime behaviour byte-for-byte; raise it (e.g. `--dbcache=8192`) on a
     /// box with spare RAM. See `bitcoin-core/src/kernel/caches.h`
@@ -3979,19 +3977,6 @@ fn main() -> anyhow::Result<()> {
     rt.block_on(async_main(cli))
 }
 
-/// Split a single `--dbcache` budget (MiB) into the RocksDB shared block cache
-/// and the in-memory coins cache, mirroring blockbrew's RocksDB-aware 80/20
-/// split (`blockbrew/cmd/blockbrew/main.go:computeCacheSplit`) and the spirit
-/// of Bitcoin Core's `kernel::CacheSizes` ("DB caches get a share, the rest
-/// goes to the coins cache", `bitcoin-core/src/kernel/caches.h`). A RocksDB
-/// backing store (unlike Core's leveldb) serves hot UTXO reads from its block
-/// cache, so the block cache earns a real 20% share rather than Core's tiny
-/// fixed caps.
-///
-/// Returns `(block_cache_bytes, coins_cache_bytes)`, summing to exactly the
-/// (clamped) total. Clamped to [4, 65536] MiB so a fat-fingered `--dbcache=0`
-/// cannot zero a cache. For the default 2560 MiB: 512 MiB block + 2048 MiB
-/// coins — byte-for-byte the prior hardcoded-512-block + 2048-coins behavior.
 /// Make the baked assumeUTXO base-tail bands retroactive.
 ///
 /// Snapshot activation persists a band via `put_base_tail_headers`, but that
@@ -4064,12 +4049,14 @@ fn backfill_assumeutxo_base_tails(
     }
 }
 
+/// Split a single `--dbcache` budget (MiB) into `(block_cache_bytes, coins_cache_bytes)`
+/// summing to the clamped `[4, 65536]` MiB total (`rustoshi_storage::split_dbcache`).
+/// Above 1500 MiB (including default 2560 MiB -> 512 MiB block + 2048 MiB coins),
+/// RocksDB gets 20% and the coins cache gets 80%; below 1500 MiB, RocksDB holds a
+/// 300 MiB floor (capped at 2/3 of total below 450 MiB) so `--dbcache=450` does not
+/// thrash SST metadata reads.
 fn split_dbcache(dbcache_mib: usize) -> (usize, usize) {
-    let mib = dbcache_mib.clamp(4, 65536);
-    let total = mib * 1024 * 1024;
-    let block = total / 5; // 20% -> RocksDB shared block cache
-    let coins = total - block; // 80% -> in-memory coins cache
-    (block, coins)
+    rustoshi_storage::split_dbcache(dbcache_mib)
 }
 
 /// The peer config's connection caps for `--maxconnections`: outbound
@@ -4352,10 +4339,11 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     // `bitcoin-core/src/kernel/caches.h`.
     let db_path = datadir.join("chainstate");
 
-    // `--dbcache` is the TOTAL cache budget. Split it (blockbrew-style 80/20,
-    // RocksDB-aware) into the RocksDB shared block cache and the in-memory
-    // coins cache; the block share replaces the formerly-hardcoded 512 MiB
-    // block cache so a single knob trades total RAM for fewer disk reads.
+    // `--dbcache` is the TOTAL cache budget. Split it (`split_dbcache`: 80/20
+    // above 1500 MiB, with a 300 MiB RocksDB block-cache floor capped at 2/3
+    // of total when lowered) into the RocksDB shared block cache and the
+    // in-memory coins cache so a single knob trades total RAM for fewer disk
+    // reads without SST metadata thrashing at `--dbcache=450`.
     // `dbcache_bytes` (the coins share) is computed once and used at every
     // `utxo_view` construction below; the block share is handed to RocksDB at
     // open time. The default 2560 MiB splits to 2048 coins + 512 block, exactly
