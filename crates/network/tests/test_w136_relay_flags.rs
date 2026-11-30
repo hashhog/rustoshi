@@ -172,12 +172,13 @@ fn g6_announce_block_called_from_chain_advance() {
     );
 }
 
-/// G6b (2026-09-26) — once blocks are announced, peers fetch them at once.
-/// A block connected since the last durable flush exists only in
-/// `pending_blocks`; getdata must serve it from there (it used to be dropped
-/// silently, and Core then waits out its block-download timeout). Also
-/// MSG_CMPCT_BLOCK is answered with the full block, and getheaders is always
-/// answered (empty when the peer has our tip) as in Core.
+/// G6b (2026-09-26 / updated for flat-file block storage) — once blocks are
+/// announced, peers fetch them at once. Each connected block writes its body to
+/// `blk*.dat` via `put_block_at_height` before the tip is published or
+/// announced, so `serve_queued_getdata` serves it directly from `block_store`
+/// without holding `pending_blocks` clones in RAM. Also MSG_CMPCT_BLOCK is
+/// answered, and getheaders is always answered (empty when the peer has our tip)
+/// as in Core.
 #[test]
 fn g6b_getdata_and_getheaders_serving_after_announce() {
     let main_rs = include_str!("../../../rustoshi/src/main.rs");
@@ -186,8 +187,10 @@ fn g6b_getdata_and_getheaders_serving_after_announce() {
         "getdata must serve MSG_CMPCT_BLOCK"
     );
     assert!(
-        main_rs.contains(".find(|(h, _, _)| *h == item.hash)"),
-        "getdata must fall back to not-yet-flushed pending_blocks"
+        main_rs.contains("block_store.get_block(&item.hash)")
+            && main_rs.contains("block_store.put_block_at_height(&block_hash, &block, height)")
+            && !main_rs.contains("let mut pending_blocks"),
+        "connected blocks must be persisted to flat files before announce and served via block_store without pending_blocks clones"
     );
     assert!(
         !main_rs.contains("if best_header > our_height + 1000 || best_header == 0 {"),

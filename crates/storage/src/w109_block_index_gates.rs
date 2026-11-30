@@ -664,8 +664,8 @@ mod tests {
         let (_dir, db) = temp_db();
         let store = BlockStore::new(&db);
 
-        let hash = make_hash(0x55);
         let block = coin_block(10);
+        let hash = block.block_hash();
         store.put_block(&hash, &block).unwrap();
         store.put_undo(&hash, &UndoData { spent_coins: vec![] }).unwrap();
 

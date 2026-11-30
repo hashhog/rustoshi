@@ -28243,38 +28243,39 @@ mod tests {
         // Core refuses to prune a chain shorter than nPruneAfterHeight (1000
         // on regtest: "Blockchain is too short for pruning."), so the chain
         // must reach past it.
-        {
-            let store = BlockStore::new(&db);
-            let tip = 1000 + MIN_BLOCKS_TO_KEEP + 50;
-            for h in 1..=tip {
-                let header = BlockHeader {
+        let synth_block = |h: u32| -> Block {
+            Block {
+                header: BlockHeader {
                     version: 1,
                     prev_block_hash: Hash256::ZERO,
                     merkle_root: Hash256::ZERO,
                     timestamp: 1_700_000_000 + h,
                     bits: 0x1d00ffff,
                     nonce: h,
-                };
-                let mut hash_bytes = [0u8; 32];
-                hash_bytes[0..4].copy_from_slice(&h.to_be_bytes());
-                let hash = Hash256(hash_bytes);
-                let block = Block {
-                    header: header.clone(),
-                    transactions: vec![Transaction {
-                        version: 1,
-                        inputs: vec![TxIn {
-                            previous_output: OutPoint::null(),
-                            script_sig: vec![h as u8],
-                            sequence: 0xFFFFFFFF,
-                            witness: Vec::new(),
-                        }],
-                        outputs: vec![TxOut {
-                            value: 50_0000_0000,
-                            script_pubkey: vec![0x51],
-                        }],
-                        lock_time: 0,
+                },
+                transactions: vec![Transaction {
+                    version: 1,
+                    inputs: vec![TxIn {
+                        previous_output: OutPoint::null(),
+                        script_sig: vec![h as u8],
+                        sequence: 0xFFFFFFFF,
+                        witness: Vec::new(),
                     }],
-                };
+                    outputs: vec![TxOut {
+                        value: 50_0000_0000,
+                        script_pubkey: vec![0x51],
+                    }],
+                    lock_time: 0,
+                }],
+            }
+        };
+        let tip = 1000 + MIN_BLOCKS_TO_KEEP + 50;
+        {
+            let store = BlockStore::new(&db);
+            for h in 1..=tip {
+                let block = synth_block(h);
+                let header = block.header.clone();
+                let hash = block.block_hash();
                 store.put_header(&hash, &header).unwrap();
                 store.put_block(&hash, &block).unwrap();
                 store.put_height_index(h, &hash).unwrap();
@@ -28300,9 +28301,7 @@ mod tests {
                     .unwrap();
                 store.put_undo(&hash, &UndoData { spent_coins: vec![] }).unwrap();
             }
-            let mut tip_bytes = [0u8; 32];
-            tip_bytes[0..4].copy_from_slice(&tip.to_be_bytes());
-            store.set_best_block(&Hash256(tip_bytes), tip).unwrap();
+            store.set_best_block(&synth_block(tip).block_hash(), tip).unwrap();
         }
 
         // RpcState in `-prune=1` manual-only mode.
@@ -28318,13 +28317,8 @@ mod tests {
 
         // Verify low blocks dropped, high blocks intact.
         let store = BlockStore::new(&db);
-        let mut h_low = [0u8; 32];
-        h_low[0..4].copy_from_slice(&3u32.to_be_bytes());
-        assert!(!store.has_block(&Hash256(h_low)).unwrap());
-
-        let mut h_high = [0u8; 32];
-        h_high[0..4].copy_from_slice(&50u32.to_be_bytes());
-        assert!(store.has_block(&Hash256(h_high)).unwrap());
+        assert!(!store.has_block(&synth_block(3).block_hash()).unwrap());
+        assert!(store.has_block(&synth_block(50).block_hash()).unwrap());
 
         // Watermark advanced and getblockchaininfo reflects it.
         assert_eq!(store.get_prune_height().unwrap(), 5);
@@ -28337,31 +28331,33 @@ mod tests {
     /// Assumeutxo-boot hole: genesis + heights 10..=20, tip 20.
     /// Mirrors the live mainnet shape (genesis + tail band, hole in 1..floor-1).
     fn seed_snapshot_hole_chain(db: &ChainDb, floor: u32, tip: u32) -> Hash256 {
+        fn dummy(n: u32) -> rustoshi_primitives::Block {
+            rustoshi_primitives::Block {
+                header: rustoshi_primitives::BlockHeader {
+                    version: 1,
+                    prev_block_hash: Hash256::ZERO,
+                    merkle_root: Hash256::ZERO,
+                    timestamp: 1 + n,
+                    bits: 0x207f_ffff,
+                    nonce: n,
+                },
+                transactions: vec![],
+            }
+        }
         fn h(n: u32) -> Hash256 {
-            let mut b = [0u8; 32];
-            b[0..4].copy_from_slice(&n.to_be_bytes());
-            Hash256(b)
+            dummy(n).block_hash()
         }
         let store = BlockStore::new(db);
         store.put_height_index(0, &h(0)).unwrap();
         // Genesis body so height 0 is complete; dummy bodies on the indexed
         // tail so pruneheight follows BLOCK DATA (the tail start), not "tip
         // has no body". The hole 1..floor-1 stays body-less and unindexed.
-        let dummy = rustoshi_primitives::Block {
-            header: rustoshi_primitives::BlockHeader {
-                version: 1,
-                prev_block_hash: Hash256::ZERO,
-                merkle_root: Hash256::ZERO,
-                timestamp: 1,
-                bits: 0x207f_ffff,
-                nonce: 0,
-            },
-            transactions: vec![],
-        };
-        store.put_block(&h(0), &dummy).unwrap();
+        store.put_block(&h(0), &dummy(0)).unwrap();
         for n in floor..=tip {
-            store.put_height_index(n, &h(n)).unwrap();
-            store.put_block(&h(n), &dummy).unwrap();
+            let b = dummy(n);
+            let hash = b.block_hash();
+            store.put_height_index(n, &hash).unwrap();
+            store.put_block(&hash, &b).unwrap();
         }
         let tip_hash = h(tip);
         store.set_best_block(&tip_hash, tip).unwrap();

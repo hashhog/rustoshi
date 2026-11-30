@@ -3,11 +3,13 @@
 //! Provides a type-safe interface to the underlying RocksDB instance with
 //! column family management and atomic batch writes.
 
+use crate::blockstore::{BlockFileInfo, BlockFileLocation, FlatBlockStore, FlatFilePos};
 use crate::columns::*;
 use rocksdb::{ColumnFamilyDescriptor, Options, WriteBatch, DB};
 use std::mem::ManuallyDrop;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 // ============================================================
 // METADATA KEYS
@@ -162,6 +164,108 @@ pub(crate) mod test_read_counter {
     }
 }
 
+/// Thread-local fault injection and ordering trace for `FlatBlockStore::flush`
+/// (`sync_data`) vs RocksDB `WriteBatch` commits (`try_write_batch` and
+/// `raw_write_internal`). Inert unless armed on the current test thread.
+#[cfg(test)]
+pub(crate) mod flat_sync_test_hook {
+    use std::cell::RefCell;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum FlatSyncEvent {
+        SyncData {
+            is_blk: bool,
+            file_num: i32,
+            ok: bool,
+        },
+        DbWriteBatch,
+    }
+
+    #[derive(Default)]
+    struct State {
+        recording: bool,
+        call_index: u32,
+        fail_calls: Vec<u32>,
+        events: Vec<FlatSyncEvent>,
+    }
+
+    thread_local! {
+        static STATE: RefCell<State> = RefCell::new(State::default());
+    }
+
+    pub(crate) fn arm(fail_on_1based_calls: &[u32]) {
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            st.recording = true;
+            st.call_index = 0;
+            st.fail_calls = fail_on_1based_calls.to_vec();
+            st.events.clear();
+        });
+    }
+
+    pub(crate) fn reset() {
+        STATE.with(|s| {
+            *s.borrow_mut() = State::default();
+        });
+    }
+
+    pub(crate) fn take_events() -> Vec<FlatSyncEvent> {
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            std::mem::take(&mut st.events)
+        })
+    }
+
+    pub(crate) fn sync_file_data(
+        file: &std::fs::File,
+        is_blk: bool,
+        file_num: i32,
+    ) -> std::io::Result<()> {
+        let should_fail = STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if !st.recording {
+                return None;
+            }
+            st.call_index += 1;
+            let idx = st.call_index;
+            Some(st.fail_calls.contains(&idx))
+        });
+        match should_fail {
+            None => file.sync_data(),
+            Some(true) => {
+                STATE.with(|s| {
+                    s.borrow_mut().events.push(FlatSyncEvent::SyncData {
+                        is_blk,
+                        file_num,
+                        ok: false,
+                    });
+                });
+                Err(std::io::Error::other("injected flat-file sync_data error"))
+            }
+            Some(false) => {
+                let res = file.sync_data();
+                STATE.with(|s| {
+                    s.borrow_mut().events.push(FlatSyncEvent::SyncData {
+                        is_blk,
+                        file_num,
+                        ok: res.is_ok(),
+                    });
+                });
+                res
+            }
+        }
+    }
+
+    pub(crate) fn record_db_write() {
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if st.recording {
+                st.events.push(FlatSyncEvent::DbWriteBatch);
+            }
+        });
+    }
+}
+
 /// Test gate: a compaction filter blocks in `block_in_filter` until
 /// `release`, so close's join of that compaction is observable.
 #[cfg(test)]
@@ -212,6 +316,120 @@ pub struct ChainDb {
     /// Gate-6 fault injection (disk full / EIO). Inert unless a test arms it;
     /// the production cost is one relaxed atomic load per read/write.
     faults: FaultInjection,
+    /// Append-only `blk*.dat` / `rev*.dat` flat-file block and undo store.
+    flat_store: Mutex<FlatBlockStore>,
+}
+
+fn resolve_blocks_dir(path: &Path) -> PathBuf {
+    let is_chainstate_subdir = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s == "chainstate" || s.starts_with("chainstate_"))
+        .unwrap_or(false);
+    if is_chainstate_subdir {
+        path.parent().unwrap_or(path).join("blocks")
+    } else {
+        path.join("blocks")
+    }
+}
+
+pub(crate) const FLAT_META_KEY: &[u8] = b"F";
+
+pub(crate) fn flat_loc_key(hash: &[u8]) -> [u8; 33] {
+    let mut k = [0u8; 33];
+    k[0] = b'l';
+    k[1..33].copy_from_slice(&hash[0..32]);
+    k
+}
+
+pub(crate) fn flat_file_info_key(file_num: i32) -> [u8; 5] {
+    let mut k = [0u8; 5];
+    k[0] = b'f';
+    k[1..5].copy_from_slice(&file_num.to_le_bytes());
+    k
+}
+
+pub(crate) fn flat_file_block_key(file_num: i32, hash: &[u8]) -> [u8; 37] {
+    let mut k = [0u8; 37];
+    k[0] = b'i';
+    k[1..5].copy_from_slice(&(file_num as u32).to_be_bytes());
+    k[5..37].copy_from_slice(&hash[0..32]);
+    k
+}
+
+pub(crate) fn encode_flat_loc(loc: &BlockFileLocation, height_recorded: bool) -> [u8; 17] {
+    let mut b = [0u8; 17];
+    b[0..4].copy_from_slice(&loc.data_pos.file_num.to_le_bytes());
+    b[4..8].copy_from_slice(&loc.data_pos.pos.to_le_bytes());
+    b[8..12].copy_from_slice(&loc.undo_pos.file_num.to_le_bytes());
+    b[12..16].copy_from_slice(&loc.undo_pos.pos.to_le_bytes());
+    b[16] = u8::from(height_recorded);
+    b
+}
+
+pub(crate) fn decode_flat_loc(bytes: &[u8]) -> Result<(BlockFileLocation, bool), StorageError> {
+    if bytes.len() != 16 && bytes.len() != 17 {
+        return Err(StorageError::Corruption(format!(
+            "BlockFileLocation: expected 16 or 17 bytes, got {}",
+            bytes.len()
+        )));
+    }
+    let data_file = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let data_pos = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let undo_file = i32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let undo_pos = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let height_recorded = bytes.get(16).copied().unwrap_or(0) != 0;
+    Ok((
+        BlockFileLocation {
+            data_pos: FlatFilePos::new(data_file, data_pos),
+            undo_pos: FlatFilePos::new(undo_file, undo_pos),
+        },
+        height_recorded,
+    ))
+}
+
+pub(crate) fn encode_flat_file_info(info: &BlockFileInfo) -> [u8; 36] {
+    let mut b = [0u8; 36];
+    b[0..4].copy_from_slice(&info.n_blocks.to_le_bytes());
+    b[4..8].copy_from_slice(&info.n_size.to_le_bytes());
+    b[8..12].copy_from_slice(&info.n_undo_size.to_le_bytes());
+    b[12..16].copy_from_slice(&info.height_first.to_le_bytes());
+    b[16..20].copy_from_slice(&info.height_last.to_le_bytes());
+    b[20..28].copy_from_slice(&info.time_first.to_le_bytes());
+    b[28..36].copy_from_slice(&info.time_last.to_le_bytes());
+    b
+}
+
+pub(crate) fn decode_flat_file_info(bytes: &[u8]) -> Result<BlockFileInfo, StorageError> {
+    if bytes.len() != 36 {
+        return Err(StorageError::Corruption(format!(
+            "BlockFileInfo: expected 36 bytes, got {}",
+            bytes.len()
+        )));
+    }
+    Ok(BlockFileInfo {
+        n_blocks: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        n_size: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        n_undo_size: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+        height_first: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+        height_last: u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+        time_first: u64::from_le_bytes(bytes[20..28].try_into().unwrap()),
+        time_last: u64::from_le_bytes(bytes[28..36].try_into().unwrap()),
+    })
+}
+
+pub(crate) fn encode_flat_meta(
+    current_file: i32,
+    have_pruned: bool,
+    file_count: u32,
+    magic: [u8; 4],
+) -> [u8; 13] {
+    let mut b = [0u8; 13];
+    b[0..4].copy_from_slice(&current_file.to_le_bytes());
+    b[4] = u8::from(have_pruned);
+    b[5..9].copy_from_slice(&file_count.to_le_bytes());
+    b[9..13].copy_from_slice(&magic);
+    b
 }
 
 /// Gate-6 fault injection: makes the next N writes (or reads of one column
@@ -301,13 +519,19 @@ impl ChainDb {
             .collect();
 
         let db = DB::open_cf_descriptors(&db_opts, path, cf_descriptors)?;
+        let flat_store = FlatBlockStore::new(
+            resolve_blocks_dir(path),
+            &rustoshi_consensus::NetworkMagic([0xf9, 0xbe, 0xb4, 0xd9]),
+        );
         let handle = Self {
             db: ManuallyDrop::new(db),
             write_batch_count: AtomicU64::new(0),
             skip_close_wait: AtomicBool::new(false),
             faults: FaultInjection::default(),
+            flat_store: Mutex::new(flat_store),
         };
         handle.check_and_init_version()?;
+        handle.load_flat_store_from_db()?;
         Ok(handle)
     }
 
@@ -371,7 +595,134 @@ impl ChainDb {
         self.db
             .delete_cf(&cf, key)
             .map_err(|e| self.write_failed("delete_cf", e.into()))?;
+        if (cf_name == CF_BLOCKS || cf_name == CF_UNDO) && key.len() == 32 {
+            self.clear_flat_coord_on_direct_delete(cf_name == CF_BLOCKS, key)?;
+        }
         Ok(())
+    }
+
+    fn clear_flat_coord_on_direct_delete(
+        &self,
+        clear_data: bool,
+        key: &[u8],
+    ) -> Result<(), StorageError> {
+        let Some(idx_cf) = self.db.cf_handle(CF_BLOCK_INDEX) else {
+            return Ok(());
+        };
+        let lk = flat_loc_key(key);
+        let mut hb = [0u8; 32];
+        hb.copy_from_slice(key);
+        let hash = rustoshi_primitives::Hash256(hb);
+        if let Ok(mut fs) = self.flat_store.lock() {
+            fs.remove_staged_location(&hash);
+        }
+        if let Some(raw) = self.db.get_cf(&idx_cf, lk)? {
+            let (mut loc, hr) = decode_flat_loc(&raw)?;
+            if clear_data {
+                loc.data_pos = FlatFilePos::null();
+            } else {
+                loc.undo_pos = FlatFilePos::null();
+            }
+            if !loc.has_data() && !loc.has_undo() {
+                self.db.delete_cf(&idx_cf, lk)?;
+            } else {
+                self.db.put_cf(&idx_cf, lk, encode_flat_loc(&loc, hr))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Set the flat-file network magic before blocks are written (no-op once
+    /// flat files already hold persisted records).
+    pub fn set_network_magic(&self, magic: &rustoshi_consensus::NetworkMagic) {
+        if let Ok(mut fs) = self.flat_store.lock() {
+            fs.set_magic_if_empty(magic);
+        }
+    }
+
+    /// Run `f` under the flat-file store mutex.
+    pub(crate) fn with_flat_store<R>(
+        &self,
+        f: impl FnOnce(&mut FlatBlockStore) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
+        let mut guard = self
+            .flat_store
+            .lock()
+            .map_err(|_| StorageError::Corruption("flat_store mutex poisoned".into()))?;
+        f(&mut guard)
+    }
+
+    /// Flush (`fdatasync`) all dirty `blk*.dat` / `rev*.dat` files.
+    pub fn flush_flat_files(&self) -> Result<(), StorageError> {
+        self.with_flat_store(|fs| fs.flush())
+    }
+
+    /// Read a column-family key without incrementing `test_read_counter` (used
+    /// for internal flat-file metadata bookkeeping during writes/open).
+    pub(crate) fn raw_get_cf(
+        &self,
+        cf_name: &str,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let cf = self
+            .db
+            .cf_handle(cf_name)
+            .ok_or_else(|| StorageError::Corruption(format!("missing column family: {}", cf_name)))?;
+        match self.read_once(cf_name, || self.db.get_cf(&cf, key)) {
+            Ok(v) => Ok(v),
+            Err(_) => self.read_retry_or_abort(cf_name, || self.db.get_cf(&cf, key)),
+        }
+    }
+
+    /// Commit an internal single-op `WriteBatch` (such as `put_block` updating
+    /// `[b'l', hash]` + `[b'f', file]` + `[b'F']`) with `put_cf` fault semantics
+    /// (honours `inject_write_faults`, `fdatasync`s dirty flat files before
+    /// writing locators, and does NOT bump `write_batch_count`).
+    pub(crate) fn raw_write_internal(&self, batch: WriteBatch) -> Result<(), StorageError> {
+        if take_fault(&self.faults.writes) {
+            return Err(self.write_failed("put_cf", injected_fault("put_cf")));
+        }
+        self.flush_flat_files()
+            .map_err(|e| self.write_failed("flush_flat_files", e))?;
+        #[cfg(test)]
+        flat_sync_test_hook::record_db_write();
+        self.db
+            .write(batch)
+            .map_err(|e| self.write_failed("put_cf", e.into()))?;
+        Ok(())
+    }
+
+    fn load_flat_store_from_db(&self) -> Result<(), StorageError> {
+        let Some(idx_cf) = self.db.cf_handle(CF_BLOCK_INDEX) else {
+            return Ok(());
+        };
+        let Some(meta) = self.db.get_cf(&idx_cf, FLAT_META_KEY)? else {
+            return Ok(());
+        };
+        if meta.len() < 9 {
+            return Err(StorageError::Corruption(format!(
+                "flat-file meta 'F' too short: {} bytes",
+                meta.len()
+            )));
+        }
+        let current_file = i32::from_le_bytes([meta[0], meta[1], meta[2], meta[3]]);
+        let have_pruned = meta[4] != 0;
+        let file_count = u32::from_le_bytes([meta[5], meta[6], meta[7], meta[8]]);
+        let magic = if meta.len() >= 13 {
+            [meta[9], meta[10], meta[11], meta[12]]
+        } else {
+            [0xf9, 0xbe, 0xb4, 0xd9]
+        };
+        let mut files = Vec::with_capacity(file_count as usize);
+        for n in 0..(file_count as i32) {
+            if let Some(raw) = self.db.get_cf(&idx_cf, flat_file_info_key(n))? {
+                files.push((n, decode_flat_file_info(&raw)?));
+            }
+        }
+        self.with_flat_store(|fs| {
+            fs.restore_persisted_state(current_file, have_pruned, magic, files);
+            fs.scan_and_unlink_pruned_files()
+        })
     }
 
     /// Execute a batch of writes atomically.
@@ -396,7 +747,15 @@ impl ChainDb {
         if take_fault(&self.faults.writes) {
             return Err(injected_fault("write_batch"));
         }
+        // Durability invariant: every dirty blk*.dat / rev*.dat write MUST hit
+        // stable storage before any RocksDB batch that may advance best_block_hash.
+        self.flush_flat_files()?;
+        #[cfg(test)]
+        flat_sync_test_hook::record_db_write();
         self.db.write(batch)?;
+        if let Ok(mut fs) = self.flat_store.lock() {
+            fs.clear_staged_locations();
+        }
         self.write_batch_count.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -524,6 +883,20 @@ impl ChainDb {
         let mut ro = rocksdb::ReadOptions::default();
         ro.fill_cache(false);
         Ok(self.db.get_pinned_cf_opt(&cf, key, &ro)?.is_some())
+    }
+
+    /// Uncached point read (`fill_cache = false`) that counts as one read in
+    /// `test_read_counter`.
+    pub fn get_cf_uncached(&self, cf_name: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        #[cfg(test)]
+        test_read_counter::bump();
+        let cf = self
+            .db
+            .cf_handle(cf_name)
+            .ok_or_else(|| StorageError::Corruption(format!("missing column family: {}", cf_name)))?;
+        let mut ro = rocksdb::ReadOptions::default();
+        ro.fill_cache(false);
+        Ok(self.db.get_cf_opt(&cf, key, &ro)?)
     }
 
     /// Forward iteration over `cf_name` starting at the first key `>= from`.
@@ -682,13 +1055,19 @@ impl ChainDb {
             .collect();
 
         let db = DB::open_cf_descriptors(&db_opts, path, cf_descriptors)?;
+        let flat_store = FlatBlockStore::new(
+            resolve_blocks_dir(path),
+            &rustoshi_consensus::NetworkMagic([0xf9, 0xbe, 0xb4, 0xd9]),
+        );
         let handle = Self {
             db: ManuallyDrop::new(db),
             write_batch_count: AtomicU64::new(0),
             skip_close_wait: AtomicBool::new(false),
             faults: FaultInjection::default(),
+            flat_store: Mutex::new(flat_store),
         };
         handle.check_and_init_version()?;
+        handle.load_flat_store_from_db()?;
         Ok(handle)
     }
 
@@ -711,6 +1090,7 @@ impl ChainDb {
     /// WriteOptionsFile -> fsync`). `shutting_down_` already stops new
     /// compactions from being scheduled.
     pub fn cancel_background_compactions(&self) -> Result<(), StorageError> {
+        let _ = self.flush_flat_files();
         // wait=false sets shutting_down and returns. It does not join.
         self.db.cancel_all_background_work(false);
         self.skip_close_wait.store(true, Ordering::Release);
@@ -754,13 +1134,19 @@ impl ChainDb {
             .collect();
 
         let db = DB::open_cf_descriptors(&db_opts, path, cf_descriptors)?;
+        let flat_store = FlatBlockStore::new(
+            resolve_blocks_dir(path),
+            &rustoshi_consensus::NetworkMagic([0xf9, 0xbe, 0xb4, 0xd9]),
+        );
         let handle = Self {
             db: ManuallyDrop::new(db),
             write_batch_count: AtomicU64::new(0),
             skip_close_wait: AtomicBool::new(false),
             faults: FaultInjection::default(),
+            flat_store: Mutex::new(flat_store),
         };
         handle.check_and_init_version()?;
+        handle.load_flat_store_from_db()?;
         Ok(handle)
     }
 
