@@ -828,7 +828,7 @@ fn flush_retry_after_sync_error_fsyncs_dirty_flat_files_before_tip_write() {
     let u1 = make_sized_undo(1, 64);
     db.with_flat_store(|fs| {
         fs.write_block_bytes_deferred(&b1.serialize(), Some((1, b1.header.timestamp as u64)))?;
-        fs.write_undo_bytes_deferred(0, &format_v2::encode_undo_data(&u1))?;
+        fs.write_undo_bytes_deferred(0, &h1, &format_v2::encode_undo_data(&u1))?;
         Ok(())
     })
     .expect("stage deferred flat-file bytes");
@@ -883,7 +883,7 @@ fn flush_retry_after_sync_error_fsyncs_dirty_flat_files_before_tip_write() {
     let u2 = make_sized_undo(2, 64);
     db.with_flat_store(|fs| {
         fs.write_block_bytes_deferred(&b2.serialize(), Some((2, b2.header.timestamp as u64)))?;
-        fs.write_undo_bytes_deferred(0, &format_v2::encode_undo_data(&u2))?;
+        fs.write_undo_bytes_deferred(0, &h2, &format_v2::encode_undo_data(&u2))?;
         Ok(())
     })
     .expect("stage deferred flat-file bytes for block 2");

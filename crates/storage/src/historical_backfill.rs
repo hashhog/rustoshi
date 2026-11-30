@@ -1495,11 +1495,15 @@ mod tests {
         assert_eq!(store.historical_backfill_floor().unwrap(), Some(10));
     }
 
+    fn fake_block(height: u32) -> Block {
+        let mut b = ChainParams::regtest().genesis_block;
+        b.header.timestamp = 2_000_000_000 + height;
+        b.header.nonce = height;
+        b
+    }
+
     fn fake_hash(height: u32) -> Hash256 {
-        let mut b = [0u8; 32];
-        b[..4].copy_from_slice(&height.to_be_bytes());
-        b[31] = 0xbf;
-        Hash256(b)
+        fake_block(height).block_hash()
     }
 
     /// 2026-09-26 mainnet wedge (gdb: main thread in `next_body_hashes` ->
@@ -1527,11 +1531,12 @@ mod tests {
         let store = BlockStore::new(&db);
         let params = ChainParams::regtest();
         store.init_genesis(&params).unwrap();
-        let body = params.genesis_block.clone();
         for h in 1..=N + 1 {
-            store.put_height_index(h, &fake_hash(h)).unwrap();
+            let blk = fake_block(h);
+            let hash = blk.block_hash();
+            store.put_height_index(h, &hash).unwrap();
             if h != 1 && h != FAR && h <= N {
-                store.put_block(&fake_hash(h), &body).unwrap();
+                store.put_block(&hash, &blk).unwrap();
             }
         }
         store.set_historical_backfill_floor(N + 1).unwrap();
@@ -1603,8 +1608,8 @@ mod tests {
         );
 
         // Phase 4: bodies land; cursor must still reach completion and clear the floor.
-        store.put_block(&fake_hash(1), &body).unwrap();
-        store.put_block(&fake_hash(FAR), &body).unwrap();
+        store.put_block(&fake_hash(1), &fake_block(1)).unwrap();
+        store.put_block(&fake_hash(FAR), &fake_block(FAR)).unwrap();
         for _ in 0..MAX_CALLS {
             if bf.bodies_complete() {
                 break;
@@ -1822,11 +1827,12 @@ mod tests {
             let store = BlockStore::new(&db);
             let params = ChainParams::regtest();
             store.init_genesis(&params).unwrap();
-            let body = params.genesis_block.clone();
             for h in 1..=n + 1 {
-                store.put_height_index(h, &fake_hash(h)).unwrap();
+                let blk = fake_block(h);
+                let hash = blk.block_hash();
+                store.put_height_index(h, &hash).unwrap();
                 if h <= bodies_top {
-                    store.put_block(&fake_hash(h), &body).unwrap();
+                    store.put_block(&hash, &blk).unwrap();
                 }
             }
             store.set_historical_backfill_floor(n + 1).unwrap();

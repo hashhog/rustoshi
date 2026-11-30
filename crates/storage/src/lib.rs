@@ -1345,42 +1345,45 @@ mod tests {
     // Reference: `bitcoin-core/src/validation.cpp::FindFilesToPrune`,
     // `::PruneBlockFilesManual`, `::UnlinkPrunedFiles`.
 
-    /// Build a synthetic chain of `n` blocks below an arbitrary tip,
-    /// each with valid `BlockIndexEntry` + body + height-index entry.
-    /// Heights are 1..=n (genesis at 0 is initialized via params).
-    fn build_synth_chain(store: &BlockStore<'_>, n: u32) {
-        for h in 1..=n {
-            let header = BlockHeader {
+    fn synth_block(h: u32) -> Block {
+        Block {
+            header: BlockHeader {
                 version: 1,
                 prev_block_hash: Hash256::ZERO,
                 merkle_root: Hash256::ZERO,
                 timestamp: 1_700_000_000 + h,
                 bits: 0x1d00ffff,
                 nonce: h,
-            };
-            // Make the hash deterministic from height so we don't have
-            // to actually hash the block.
-            let mut hash_bytes = [0u8; 32];
-            hash_bytes[0..4].copy_from_slice(&h.to_be_bytes());
-            let hash = Hash256(hash_bytes);
-
-            let block = Block {
-                header: header.clone(),
-                transactions: vec![Transaction {
-                    version: 1,
-                    inputs: vec![TxIn {
-                        previous_output: OutPoint::null(),
-                        script_sig: vec![h as u8],
-                        sequence: 0xFFFFFFFF,
-                        witness: Vec::new(),
-                    }],
-                    outputs: vec![TxOut {
-                        value: 50_0000_0000,
-                        script_pubkey: vec![0x51],
-                    }],
-                    lock_time: 0,
+            },
+            transactions: vec![Transaction {
+                version: 1,
+                inputs: vec![TxIn {
+                    previous_output: OutPoint::null(),
+                    script_sig: vec![h as u8],
+                    sequence: 0xFFFFFFFF,
+                    witness: Vec::new(),
                 }],
-            };
+                outputs: vec![TxOut {
+                    value: 50_0000_0000,
+                    script_pubkey: vec![0x51],
+                }],
+                lock_time: 0,
+            }],
+        }
+    }
+
+    fn synth_hash(h: u32) -> Hash256 {
+        synth_block(h).block_hash()
+    }
+
+    /// Build a synthetic chain of `n` blocks below an arbitrary tip,
+    /// each with valid `BlockIndexEntry` + body + height-index entry.
+    /// Heights are 1..=n (genesis at 0 is initialized via params).
+    fn build_synth_chain(store: &BlockStore<'_>, n: u32) {
+        for h in 1..=n {
+            let block = synth_block(h);
+            let header = block.header.clone();
+            let hash = block.block_hash();
 
             store.put_header(&hash, &header).unwrap();
             store.put_block(&hash, &block).unwrap();
@@ -1407,9 +1410,7 @@ mod tests {
             store.put_undo(&hash, &undo).unwrap();
         }
         // Set tip pointer to the last block.
-        let mut tip_bytes = [0u8; 32];
-        tip_bytes[0..4].copy_from_slice(&n.to_be_bytes());
-        store.set_best_block(&Hash256(tip_bytes), n).unwrap();
+        store.set_best_block(&synth_hash(n), n).unwrap();
     }
 
     /// `prune_block` drops body + undo and clears HAVE_DATA/HAVE_UNDO,
@@ -1420,9 +1421,7 @@ mod tests {
         let store = BlockStore::new(&db);
         build_synth_chain(&store, 1);
 
-        let mut hash_bytes = [0u8; 32];
-        hash_bytes[0..4].copy_from_slice(&1u32.to_be_bytes());
-        let hash = Hash256(hash_bytes);
+        let hash = synth_hash(1);
 
         // Pre-prune: body, undo, and flags all present.
         assert!(store.has_block(&hash).unwrap());
@@ -1466,13 +1465,8 @@ mod tests {
         assert_eq!(outcome.blocks_pruned, expected_last); // heights 1..=expected_last
 
         // Verify body deleted at low heights, preserved at high heights.
-        let mut h_low = [0u8; 32];
-        h_low[0..4].copy_from_slice(&1u32.to_be_bytes());
-        assert!(!store.has_block(&Hash256(h_low)).unwrap());
-
-        let mut h_high = [0u8; 32];
-        h_high[0..4].copy_from_slice(&tip.to_be_bytes());
-        assert!(store.has_block(&Hash256(h_high)).unwrap());
+        assert!(!store.has_block(&synth_hash(1)).unwrap());
+        assert!(store.has_block(&synth_hash(tip)).unwrap());
 
         // Watermark persisted.
         assert_eq!(store.get_prune_height().unwrap(), expected_last);
@@ -1516,13 +1510,9 @@ mod tests {
         assert_eq!(outcome.blocks_pruned, target);
 
         // Verify low heights got dropped.
-        let mut h_low = [0u8; 32];
-        h_low[0..4].copy_from_slice(&5u32.to_be_bytes());
-        assert!(!store.has_block(&Hash256(h_low)).unwrap());
+        assert!(!store.has_block(&synth_hash(5)).unwrap());
         // Heights above target still intact.
-        let mut h_above = [0u8; 32];
-        h_above[0..4].copy_from_slice(&20u32.to_be_bytes());
-        assert!(store.has_block(&Hash256(h_above)).unwrap());
+        assert!(store.has_block(&synth_hash(20)).unwrap());
     }
 
     /// `manual_prune_to_height` clamps requested height against

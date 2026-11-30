@@ -301,6 +301,11 @@ impl<'a> BlockStore<'a> {
             .db
             .raw_get_cf(CF_BLOCK_INDEX, &flat_loc_key(hash.as_bytes()))?;
 
+        let persisted_loc = match raw_existing {
+            Some(ref raw) => Some(decode_flat_loc(raw)?.0),
+            None => None,
+        };
+
         self.db.with_flat_store(|fs| {
             let (mut loc, mut hr) = if let Some(staged) = fs.get_staged_location(hash) {
                 staged
@@ -319,6 +324,11 @@ impl<'a> BlockStore<'a> {
                     .as_deref()
                     == Some(block_bytes.as_slice());
 
+            let needs_file_meta = persisted_loc
+                .as_ref()
+                .map(|p| p.data_pos != loc.data_pos)
+                .unwrap_or(true);
+
             if already_identical {
                 if !hr {
                     if let Some((h, ts)) = meta {
@@ -330,6 +340,31 @@ impl<'a> BlockStore<'a> {
                         }
                         hr = true;
                     }
+                }
+                if needs_file_meta {
+                    let fnum = loc.data_pos.file_num;
+                    if let Some(fi) = fs.get_file_info(fnum) {
+                        batch.put_cf(
+                            idx_cf,
+                            flat_file_info_key(fnum),
+                            encode_flat_file_info(fi),
+                        );
+                    }
+                    batch.put_cf(
+                        idx_cf,
+                        FLAT_META_KEY,
+                        encode_flat_meta(
+                            fs.current_file_num(),
+                            fs.have_pruned(),
+                            fs.file_count() as u32,
+                            fs.magic_bytes(),
+                        ),
+                    );
+                    batch.put_cf(
+                        idx_cf,
+                        flat_file_block_key(fnum, hash.as_bytes()),
+                        [],
+                    );
                 }
             } else {
                 let write_meta = if hr { None } else { meta };
@@ -387,7 +422,8 @@ impl<'a> BlockStore<'a> {
     }
 
     /// Retrieve a full block by hash from `blk*.dat` flat files, falling back to
-    /// `CF_BLOCKS` for legacy RocksDB-body datadirs and genesis.
+    /// `CF_BLOCKS` for legacy RocksDB-body datadirs and genesis. Verifies that
+    /// the deserialized header hash matches `hash`.
     pub fn get_block(&self, hash: &Hash256) -> Result<Option<Block>, StorageError> {
         if let Some(raw_loc) = self
             .db
@@ -401,37 +437,50 @@ impl<'a> BlockStore<'a> {
                 if !pruned {
                     return self
                         .db
-                        .with_flat_store(|fs| fs.read_block(&loc.data_pos))
+                        .with_flat_store(|fs| fs.read_block_for_hash(&loc.data_pos, hash))
                         .map(Some);
                 }
             }
         }
         match self.db.get_cf(CF_BLOCKS, hash.as_bytes())? {
-            Some(data) => Ok(Some(
-                Block::deserialize(&data)
-                    .map_err(|e| StorageError::Serialization(e.to_string()))?,
-            )),
+            Some(data) => {
+                let block = Block::deserialize(&data)
+                    .map_err(|e| StorageError::Serialization(e.to_string()))?;
+                let actual_hash = block.block_hash();
+                if actual_hash != *hash {
+                    return Err(StorageError::Corruption(format!(
+                        "CF_BLOCKS header hash mismatch: expected {}, got {}",
+                        hash, actual_hash
+                    )));
+                }
+                Ok(Some(block))
+            }
             None => Ok(None),
         }
     }
 
-    /// Check if we have the full block data for this hash (flat file or legacy `CF_BLOCKS`).
+    /// Check if we have an intact block record whose deserialized header hash
+    /// equals `hash` (flat file or legacy `CF_BLOCKS`).
     pub fn has_block(&self, hash: &Hash256) -> Result<bool, StorageError> {
         if let Some(raw_loc) = self
             .db
             .get_cf(CF_BLOCK_INDEX, &flat_loc_key(hash.as_bytes()))?
         {
             let (loc, _) = decode_flat_loc(&raw_loc)?;
-            if loc.has_data() {
-                let pruned =
-                    self.db
-                        .with_flat_store(|fs| Ok(fs.is_block_pruned(loc.data_pos.file_num)))?;
-                if !pruned {
-                    return Ok(true);
-                }
+            if loc.has_data()
+                && self
+                    .db
+                    .with_flat_store(|fs| Ok(fs.has_valid_block_at(&loc.data_pos, hash)))?
+            {
+                return Ok(true);
             }
         }
-        self.db.contains_key(CF_BLOCKS, hash.as_bytes())
+        match self.db.get_cf(CF_BLOCKS, hash.as_bytes())? {
+            Some(data) => Ok(Block::deserialize(&data)
+                .map(|b| b.block_hash() == *hash)
+                .unwrap_or(false)),
+            None => Ok(false),
+        }
     }
 
     // ---------------- BLOCK INDEX ----------------
@@ -694,16 +743,20 @@ impl<'a> BlockStore<'a> {
             .get_cf_uncached(CF_BLOCK_INDEX, &flat_loc_key(hash.as_bytes()))?
         {
             let (loc, _) = decode_flat_loc(&raw_loc)?;
-            if loc.has_data() {
-                let pruned =
-                    self.db
-                        .with_flat_store(|fs| Ok(fs.is_block_pruned(loc.data_pos.file_num)))?;
-                if !pruned {
-                    return Ok(true);
-                }
+            if loc.has_data()
+                && self
+                    .db
+                    .with_flat_store(|fs| Ok(fs.has_valid_block_at(&loc.data_pos, hash)))?
+            {
+                return Ok(true);
             }
         }
-        self.db.contains_key_uncached(CF_BLOCKS, hash.as_bytes())
+        match self.db.get_cf_uncached(CF_BLOCKS, hash.as_bytes())? {
+            Some(data) => Ok(Block::deserialize(&data)
+                .map(|b| b.block_hash() == *hash)
+                .unwrap_or(false)),
+            None => Ok(false),
+        }
     }
 
     /// Whether the active-chain block at `height` has a local body in `CF_BLOCKS`.
@@ -1084,6 +1137,11 @@ impl<'a> BlockStore<'a> {
             .db
             .raw_get_cf(CF_BLOCK_INDEX, &flat_loc_key(hash.as_bytes()))?;
 
+        let persisted_loc = match raw_existing {
+            Some(ref raw) => Some(decode_flat_loc(raw)?.0),
+            None => None,
+        };
+
         self.db.with_flat_store(|fs| {
             let (mut loc, hr) = if let Some(staged) = fs.get_staged_location(hash) {
                 staged
@@ -1097,10 +1155,15 @@ impl<'a> BlockStore<'a> {
             let already_identical = loc.has_undo()
                 && !fs.is_block_pruned(loc.undo_pos.file_num)
                 && fs
-                    .read_undo_bytes(&loc.undo_pos)
+                    .read_undo_bytes(&loc.undo_pos, hash)
                     .ok()
                     .as_deref()
                     == Some(undo_bytes.as_slice());
+
+            let needs_file_meta = persisted_loc
+                .as_ref()
+                .map(|p| p.undo_pos != loc.undo_pos)
+                .unwrap_or(true);
 
             if !already_identical {
                 let target_file = if loc.has_data() {
@@ -1108,7 +1171,7 @@ impl<'a> BlockStore<'a> {
                 } else {
                     fs.current_file_num()
                 };
-                let undo_pos = fs.write_undo_bytes_deferred(target_file, &undo_bytes)?;
+                let undo_pos = fs.write_undo_bytes_deferred(target_file, hash, &undo_bytes)?;
                 loc.undo_pos = undo_pos;
                 if let Some(fi) = fs.get_file_info(undo_pos.file_num) {
                     batch.put_cf(
@@ -1130,6 +1193,30 @@ impl<'a> BlockStore<'a> {
                 batch.put_cf(
                     idx_cf,
                     flat_file_block_key(undo_pos.file_num, hash.as_bytes()),
+                    [],
+                );
+            } else if needs_file_meta {
+                let fnum = loc.undo_pos.file_num;
+                if let Some(fi) = fs.get_file_info(fnum) {
+                    batch.put_cf(
+                        idx_cf,
+                        flat_file_info_key(fnum),
+                        encode_flat_file_info(fi),
+                    );
+                }
+                batch.put_cf(
+                    idx_cf,
+                    FLAT_META_KEY,
+                    encode_flat_meta(
+                        fs.current_file_num(),
+                        fs.have_pruned(),
+                        fs.file_count() as u32,
+                        fs.magic_bytes(),
+                    ),
+                );
+                batch.put_cf(
+                    idx_cf,
+                    flat_file_block_key(fnum, hash.as_bytes()),
                     [],
                 );
             }
@@ -1163,7 +1250,7 @@ impl<'a> BlockStore<'a> {
                 if !pruned {
                     let bytes = self
                         .db
-                        .with_flat_store(|fs| fs.read_undo_bytes(&loc.undo_pos))?;
+                        .with_flat_store(|fs| fs.read_undo_bytes(&loc.undo_pos, hash))?;
                     return Ok(Some(format_v2::decode_undo_data(&bytes)?));
                 }
             }
@@ -3178,10 +3265,22 @@ mod snapshot_index_floor_tests {
         (dir, db)
     }
 
+    fn dummy_block(n: u32) -> Block {
+        Block {
+            header: BlockHeader {
+                version: 1,
+                prev_block_hash: Hash256::ZERO,
+                merkle_root: Hash256::ZERO,
+                timestamp: 1 + n,
+                bits: 0x207f_ffff,
+                nonce: n,
+            },
+            transactions: vec![],
+        }
+    }
+
     fn h(n: u32) -> Hash256 {
-        let mut b = [0u8; 32];
-        b[0..4].copy_from_slice(&n.to_be_bytes());
-        Hash256(b)
+        dummy_block(n).block_hash()
     }
 
     #[test]
@@ -3238,27 +3337,14 @@ mod snapshot_index_floor_tests {
         assert_eq!(store.snapshot_index_floor(tip).unwrap(), Some(floor));
     }
 
-    fn dummy_block() -> Block {
-        Block {
-            header: BlockHeader {
-                version: 1,
-                prev_block_hash: Hash256::ZERO,
-                merkle_root: Hash256::ZERO,
-                timestamp: 1,
-                bits: 0x207f_ffff,
-                nonce: 0,
-            },
-            transactions: vec![],
-        }
-    }
-
     fn put_indexed_body(store: &BlockStore<'_>, height: u32) {
-        let hash = h(height);
+        let block = dummy_block(height);
+        let hash = block.block_hash();
         let mut status = BlockStatus::new();
         status.set(BlockStatus::VALID_HEADER);
         status.set(BlockStatus::HAVE_DATA);
         store.put_height_index(height, &hash).unwrap();
-        store.put_block(&hash, &dummy_block()).unwrap();
+        store.put_block(&hash, &block).unwrap();
         store
             .put_block_index(
                 &hash,
@@ -3266,9 +3352,9 @@ mod snapshot_index_floor_tests {
                     height,
                     status,
                     n_tx: 0,
-                    timestamp: 1,
+                    timestamp: block.header.timestamp,
                     bits: 0x207f_ffff,
-                    nonce: 0,
+                    nonce: height,
                     version: 1,
                     prev_hash: Hash256::ZERO,
                     chain_work: [0u8; 32],
@@ -3315,10 +3401,11 @@ mod snapshot_index_floor_tests {
         }
         // Bodies + block-index in the hole, no height-index rows.
         for n in 1..10u32 {
-            let hash = h(n);
+            let block = dummy_block(n);
+            let hash = block.block_hash();
             let mut status = BlockStatus::new();
             status.set(BlockStatus::HAVE_DATA);
-            store.put_block(&hash, &dummy_block()).unwrap();
+            store.put_block(&hash, &block).unwrap();
             store
                 .put_block_index(
                     &hash,

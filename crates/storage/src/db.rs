@@ -676,11 +676,14 @@ impl ChainDb {
 
     /// Commit an internal single-op `WriteBatch` (such as `put_block` updating
     /// `[b'l', hash]` + `[b'f', file]` + `[b'F']`) with `put_cf` fault semantics
-    /// (honours `inject_write_faults`, does NOT bump `write_batch_count`).
+    /// (honours `inject_write_faults`, `fdatasync`s dirty flat files before
+    /// writing locators, and does NOT bump `write_batch_count`).
     pub(crate) fn raw_write_internal(&self, batch: WriteBatch) -> Result<(), StorageError> {
         if take_fault(&self.faults.writes) {
             return Err(self.write_failed("put_cf", injected_fault("put_cf")));
         }
+        self.flush_flat_files()
+            .map_err(|e| self.write_failed("flush_flat_files", e))?;
         #[cfg(test)]
         flat_sync_test_hook::record_db_write();
         self.db

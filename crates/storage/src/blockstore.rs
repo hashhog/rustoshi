@@ -20,7 +20,9 @@ use rustoshi_consensus::NetworkMagic;
 use rustoshi_primitives::{Block, Decodable, Encodable};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(not(unix))]
+use std::io::Read;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 use crate::db::{ChainDb, StorageError};
@@ -44,10 +46,15 @@ pub const STORAGE_HEADER_BYTES: u32 = 8;
 /// Size of the trailing double-SHA256 checksum on each undo record in `rev*.dat`.
 pub const UNDO_CHECKSUM_BYTES: u32 = 32;
 
-fn sha256d_checksum(payload: &[u8]) -> [u8; 32] {
+fn undo_checksum(
+    block_hash: &rustoshi_primitives::Hash256,
+    payload: &[u8],
+) -> [u8; 32] {
     use sha2::{Digest, Sha256};
-    let first = Sha256::digest(payload);
-    let second = Sha256::digest(first);
+    let mut first = Sha256::new();
+    first.update(block_hash.as_bytes());
+    first.update(payload);
+    let second = Sha256::digest(first.finalize());
     let mut out = [0u8; 32];
     out.copy_from_slice(&second);
     out
@@ -575,11 +582,11 @@ impl FlatBlockStore {
             self.block_files.flush(&pos, true)?;
             self.dirty_blk_files.remove(&old_file);
             let undo_size = self.file_info[old_file as usize].n_undo_size;
-            if undo_size > 0 && self.undo_files.exists(old_file) {
+            if undo_size > 0 || self.dirty_rev_files.contains(&old_file) {
                 self.undo_files
                     .flush(&FlatFilePos::new(old_file, undo_size), true)?;
+                self.dirty_rev_files.remove(&old_file);
             }
-            self.dirty_rev_files.remove(&old_file);
 
             // Move to next file
             self.current_file += 1;
@@ -660,11 +667,12 @@ impl FlatBlockStore {
         Ok(data_pos)
     }
 
-    /// Write serialized undo bytes (`[magic(4)][size(4)][payload][sha256d(32)]`)
+    /// Write serialized undo bytes (`[magic(4)][size(4)][payload][sha256d(block_hash || payload)(32)]`)
     /// to `rev{file_num:05}.dat` without a per-block `fdatasync`.
     pub fn write_undo_bytes_deferred(
         &mut self,
         file_num: i32,
+        block_hash: &rustoshi_primitives::Hash256,
         undo_data: &[u8],
     ) -> Result<FlatFilePos, StorageError> {
         let target_file = if file_num >= 0 {
@@ -699,111 +707,125 @@ impl FlatBlockStore {
         let mut header = [0u8; 8];
         header[0..4].copy_from_slice(&self.magic);
         header[4..8].copy_from_slice(&undo_size.to_le_bytes());
-        let checksum = sha256d_checksum(undo_data);
+        let checksum = undo_checksum(block_hash, undo_data);
+        self.dirty_rev_files.insert(target_file);
         file.write_all(&header)?;
         file.write_all(undo_data)?;
         file.write_all(&checksum)?;
 
         self.file_info[target_file as usize].n_undo_size += total_size;
-        self.dirty_rev_files.insert(target_file);
 
         Ok(FlatFilePos::new(target_file, pos + STORAGE_HEADER_BYTES))
     }
 
-    /// Read and verify serialized undo bytes from `rev{pos.file_num:05}.dat`.
-    pub fn read_undo_bytes(&self, pos: &FlatFilePos) -> Result<Vec<u8>, StorageError> {
+    /// Read and verify serialized undo bytes from `rev{pos.file_num:05}.dat`,
+    /// checking both network magic and `sha256d(block_hash || payload)`.
+    pub fn read_undo_bytes(
+        &self,
+        pos: &FlatFilePos,
+        block_hash: &rustoshi_primitives::Hash256,
+    ) -> Result<Vec<u8>, StorageError> {
         if pos.is_null() || pos.pos < STORAGE_HEADER_BYTES {
             return Err(StorageError::NotFound("null undo file position".into()));
         }
-        let header_pos = FlatFilePos::new(pos.file_num, pos.pos - STORAGE_HEADER_BYTES);
-        let mut file = self.undo_files.open(&header_pos, true)?;
-        file.seek(SeekFrom::Start(header_pos.pos as u64))?;
-
+        let header_offset = (pos.pos - STORAGE_HEADER_BYTES) as u64;
         let mut hdr = [0u8; 8];
-        file.read_exact(&mut hdr)?;
-        if hdr[0..4] != self.magic {
-            return Err(StorageError::Corruption(format!(
-                "undo magic mismatch at {}: expected {:02x?}, got {:02x?}",
-                pos,
-                self.magic,
-                &hdr[0..4]
-            )));
-        }
-        let undo_size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-        if undo_size > MAX_BLOCKFILE_SIZE as u32 {
-            return Err(StorageError::Corruption(format!(
-                "undo size {} exceeds maximum at {}",
-                undo_size, pos
-            )));
-        }
-        let mut payload_and_sum = vec![0u8; undo_size as usize + UNDO_CHECKSUM_BYTES as usize];
-        file.read_exact(&mut payload_and_sum)?;
-        let (payload, checksum) = payload_and_sum.split_at(undo_size as usize);
-        let expected = sha256d_checksum(payload);
+
+        #[cfg(unix)]
+        let payload_and_sum = {
+            use std::os::unix::fs::FileExt;
+            let owned_file;
+            let file_ref: &File = match self.write_rev_handle {
+                Some((open_num, ref f)) if open_num == pos.file_num => f,
+                _ => {
+                    let header_pos = FlatFilePos::new(pos.file_num, pos.pos - STORAGE_HEADER_BYTES);
+                    owned_file = self.undo_files.open(&header_pos, true)?;
+                    &owned_file
+                }
+            };
+            file_ref.read_exact_at(&mut hdr, header_offset)?;
+            if hdr[0..4] != self.magic {
+                return Err(StorageError::Corruption(format!(
+                    "undo magic mismatch at {}: expected {:02x?}, got {:02x?}",
+                    pos,
+                    self.magic,
+                    &hdr[0..4]
+                )));
+            }
+            let undo_size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+            if undo_size > MAX_BLOCKFILE_SIZE as u32 {
+                return Err(StorageError::Corruption(format!(
+                    "undo size {} exceeds maximum at {}",
+                    undo_size, pos
+                )));
+            }
+            let mut buf = vec![0u8; undo_size as usize + UNDO_CHECKSUM_BYTES as usize];
+            file_ref.read_exact_at(&mut buf, pos.pos as u64)?;
+            buf
+        };
+
+        #[cfg(not(unix))]
+        let payload_and_sum = {
+            let header_pos = FlatFilePos::new(pos.file_num, pos.pos - STORAGE_HEADER_BYTES);
+            let mut file = self.undo_files.open(&header_pos, true)?;
+            file.seek(SeekFrom::Start(header_offset))?;
+            file.read_exact(&mut hdr)?;
+            if hdr[0..4] != self.magic {
+                return Err(StorageError::Corruption(format!(
+                    "undo magic mismatch at {}: expected {:02x?}, got {:02x?}",
+                    pos,
+                    self.magic,
+                    &hdr[0..4]
+                )));
+            }
+            let undo_size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+            if undo_size > MAX_BLOCKFILE_SIZE as u32 {
+                return Err(StorageError::Corruption(format!(
+                    "undo size {} exceeds maximum at {}",
+                    undo_size, pos
+                )));
+            }
+            let mut buf = vec![0u8; undo_size as usize + UNDO_CHECKSUM_BYTES as usize];
+            file.read_exact(&mut buf)?;
+            buf
+        };
+
+        let undo_size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        let (payload, checksum) = payload_and_sum.split_at(undo_size);
+        let expected = undo_checksum(block_hash, payload);
         if checksum != expected {
             return Err(StorageError::Corruption(format!(
-                "undo checksum mismatch at {}",
-                pos
+                "undo checksum mismatch at {} for block {}",
+                pos, block_hash
             )));
         }
         Ok(payload.to_vec())
     }
 
-    /// Fast header check confirming `pos` still resolves to a valid block record
-    /// on disk (not unlinked/pruned and within the file's length).
-    pub fn has_valid_block_at(&self, pos: &FlatFilePos) -> bool {
+    /// Check that `pos` resolves to an unpruned, intact block record on disk
+    /// whose deserialized header hash equals `expected_hash`.
+    pub fn has_valid_block_at(
+        &self,
+        pos: &FlatFilePos,
+        expected_hash: &rustoshi_primitives::Hash256,
+    ) -> bool {
         if pos.is_null() || pos.pos < STORAGE_HEADER_BYTES || self.is_block_pruned(pos.file_num) {
             return false;
         }
-        let header_pos = FlatFilePos::new(pos.file_num, pos.pos - STORAGE_HEADER_BYTES);
-        let Ok(mut file) = self.block_files.open(&header_pos, true) else {
-            return false;
-        };
-        let Ok(meta) = file.metadata() else {
-            return false;
-        };
-        if file.seek(SeekFrom::Start(header_pos.pos as u64)).is_err() {
-            return false;
-        }
-        let mut hdr = [0u8; 8];
-        if file.read_exact(&mut hdr).is_err() {
-            return false;
-        }
-        if hdr[0..4] != self.magic {
-            return false;
-        }
-        let sz = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
-        (pos.pos as u64).saturating_add(sz) <= meta.len()
+        self.read_block_for_hash(pos, expected_hash).is_ok()
     }
 
-    /// Fast header check confirming `pos` still resolves to a valid undo record
-    /// on disk (not unlinked/pruned and within the file's length).
-    pub fn has_valid_undo_at(&self, pos: &FlatFilePos) -> bool {
+    /// Check that `pos` resolves to an unpruned, intact undo record on disk
+    /// whose `block_hash || payload` checksum verifies for `block_hash`.
+    pub fn has_valid_undo_at(
+        &self,
+        pos: &FlatFilePos,
+        block_hash: &rustoshi_primitives::Hash256,
+    ) -> bool {
         if pos.is_null() || pos.pos < STORAGE_HEADER_BYTES || self.is_block_pruned(pos.file_num) {
             return false;
         }
-        let header_pos = FlatFilePos::new(pos.file_num, pos.pos - STORAGE_HEADER_BYTES);
-        let Ok(mut file) = self.undo_files.open(&header_pos, true) else {
-            return false;
-        };
-        let Ok(meta) = file.metadata() else {
-            return false;
-        };
-        if file.seek(SeekFrom::Start(header_pos.pos as u64)).is_err() {
-            return false;
-        }
-        let mut hdr = [0u8; 8];
-        if file.read_exact(&mut hdr).is_err() {
-            return false;
-        }
-        if hdr[0..4] != self.magic {
-            return false;
-        }
-        let sz = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
-        (pos.pos as u64)
-            .saturating_add(sz)
-            .saturating_add(UNDO_CHECKSUM_BYTES as u64)
-            <= meta.len()
+        self.read_undo_bytes(pos, block_hash).is_ok()
     }
 
     /// Read a block from disk.
@@ -812,47 +834,27 @@ impl FlatBlockStore {
     ///
     /// * `pos` - Position of the block data (after the header)
     pub fn read_block(&self, pos: &FlatFilePos) -> Result<Block, StorageError> {
-        if pos.is_null() {
-            return Err(StorageError::NotFound("null file position".into()));
-        }
-
-        // Position points to block data, so header is STORAGE_HEADER_BYTES before
-        let header_pos = FlatFilePos::new(pos.file_num, pos.pos.saturating_sub(STORAGE_HEADER_BYTES));
-
-        let mut file = self.block_files.open(&header_pos, true)?;
-        file.seek(SeekFrom::Start(header_pos.pos as u64))?;
-
-        // Read and validate magic
-        let mut magic_buf = [0u8; 4];
-        file.read_exact(&mut magic_buf)?;
-        if magic_buf != self.magic {
-            return Err(StorageError::Corruption(format!(
-                "block magic mismatch at {}: expected {:02x?}, got {:02x?}",
-                pos, self.magic, magic_buf
-            )));
-        }
-
-        // Read size
-        let mut size_buf = [0u8; 4];
-        file.read_exact(&mut size_buf)?;
-        let block_size = u32::from_le_bytes(size_buf);
-
-        // Sanity check on size
-        if block_size > MAX_BLOCKFILE_SIZE as u32 {
-            return Err(StorageError::Corruption(format!(
-                "block size {} exceeds maximum at {}",
-                block_size, pos
-            )));
-        }
-
-        // Read block data
-        let mut block_data = vec![0u8; block_size as usize];
-        file.read_exact(&mut block_data)?;
-
-        // Deserialize block
+        let block_data = self.read_raw_block(pos)?;
         let block = Block::deserialize(&block_data)
             .map_err(|e| StorageError::Serialization(e.to_string()))?;
+        Ok(block)
+    }
 
+    /// Read a block from disk and verify that its deserialized header hash
+    /// equals `expected_hash`.
+    pub fn read_block_for_hash(
+        &self,
+        pos: &FlatFilePos,
+        expected_hash: &rustoshi_primitives::Hash256,
+    ) -> Result<Block, StorageError> {
+        let block = self.read_block(pos)?;
+        let actual_hash = block.block_hash();
+        if actual_hash != *expected_hash {
+            return Err(StorageError::Corruption(format!(
+                "block header hash mismatch at {}: expected {}, got {}",
+                pos, expected_hash, actual_hash
+            )));
+        }
         Ok(block)
     }
 
@@ -860,44 +862,71 @@ impl FlatBlockStore {
     ///
     /// Returns the raw serialized block data without the header.
     pub fn read_raw_block(&self, pos: &FlatFilePos) -> Result<Vec<u8>, StorageError> {
-        if pos.is_null() {
+        if pos.is_null() || pos.pos < STORAGE_HEADER_BYTES {
             return Err(StorageError::NotFound("null file position".into()));
         }
 
-        // Position points to block data, so header is STORAGE_HEADER_BYTES before
-        let header_pos = FlatFilePos::new(pos.file_num, pos.pos.saturating_sub(STORAGE_HEADER_BYTES));
+        let header_offset = (pos.pos - STORAGE_HEADER_BYTES) as u64;
+        let mut hdr = [0u8; 8];
 
-        let mut file = self.block_files.open(&header_pos, true)?;
-        file.seek(SeekFrom::Start(header_pos.pos as u64))?;
-
-        // Read and validate magic
-        let mut magic_buf = [0u8; 4];
-        file.read_exact(&mut magic_buf)?;
-        if magic_buf != self.magic {
-            return Err(StorageError::Corruption(format!(
-                "block magic mismatch at {}: expected {:02x?}, got {:02x?}",
-                pos, self.magic, magic_buf
-            )));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            let owned_file;
+            let file_ref: &File = match self.write_blk_handle {
+                Some((open_num, ref f)) if open_num == pos.file_num => f,
+                _ => {
+                    let header_pos = FlatFilePos::new(pos.file_num, pos.pos - STORAGE_HEADER_BYTES);
+                    owned_file = self.block_files.open(&header_pos, true)?;
+                    &owned_file
+                }
+            };
+            file_ref.read_exact_at(&mut hdr, header_offset)?;
+            if hdr[0..4] != self.magic {
+                return Err(StorageError::Corruption(format!(
+                    "block magic mismatch at {}: expected {:02x?}, got {:02x?}",
+                    pos,
+                    self.magic,
+                    &hdr[0..4]
+                )));
+            }
+            let block_size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+            if block_size > MAX_BLOCKFILE_SIZE as u32 {
+                return Err(StorageError::Corruption(format!(
+                    "block size {} exceeds maximum at {}",
+                    block_size, pos
+                )));
+            }
+            let mut block_data = vec![0u8; block_size as usize];
+            file_ref.read_exact_at(&mut block_data, pos.pos as u64)?;
+            Ok(block_data)
         }
 
-        // Read size
-        let mut size_buf = [0u8; 4];
-        file.read_exact(&mut size_buf)?;
-        let block_size = u32::from_le_bytes(size_buf);
-
-        // Sanity check on size
-        if block_size > MAX_BLOCKFILE_SIZE as u32 {
-            return Err(StorageError::Corruption(format!(
-                "block size {} exceeds maximum at {}",
-                block_size, pos
-            )));
+        #[cfg(not(unix))]
+        {
+            let header_pos = FlatFilePos::new(pos.file_num, pos.pos - STORAGE_HEADER_BYTES);
+            let mut file = self.block_files.open(&header_pos, true)?;
+            file.seek(SeekFrom::Start(header_offset))?;
+            file.read_exact(&mut hdr)?;
+            if hdr[0..4] != self.magic {
+                return Err(StorageError::Corruption(format!(
+                    "block magic mismatch at {}: expected {:02x?}, got {:02x?}",
+                    pos,
+                    self.magic,
+                    &hdr[0..4]
+                )));
+            }
+            let block_size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+            if block_size > MAX_BLOCKFILE_SIZE as u32 {
+                return Err(StorageError::Corruption(format!(
+                    "block size {} exceeds maximum at {}",
+                    block_size, pos
+                )));
+            }
+            let mut block_data = vec![0u8; block_size as usize];
+            file.read_exact(&mut block_data)?;
+            Ok(block_data)
         }
-
-        // Read block data
-        let mut block_data = vec![0u8; block_size as usize];
-        file.read_exact(&mut block_data)?;
-
-        Ok(block_data)
     }
 
     /// Get the current block file number.
@@ -928,32 +957,51 @@ impl FlatBlockStore {
     }
 
     /// Flush all pending `blk*.dat` and `rev*.dat` writes to disk via `fdatasync`.
+    ///
+    /// File numbers are removed from `dirty_blk_files` / `dirty_rev_files` ONLY
+    /// after `sync_data` succeeds, so a retry after an initial sync error still
+    /// `fdatasync`s every unsynced file before `ChainDb` commits a tip or locator batch.
     pub fn flush(&mut self) -> Result<(), StorageError> {
-        let dirty_blk = std::mem::take(&mut self.dirty_blk_files);
+        let dirty_blk: Vec<i32> = self.dirty_blk_files.iter().copied().collect();
         for file_num in dirty_blk {
-            if let Some((open_num, ref f)) = self.write_blk_handle {
-                if open_num == file_num {
-                    Self::sync_file_data(f, true, file_num)?;
-                    continue;
-                }
+            if self.is_block_pruned(file_num) {
+                self.dirty_blk_files.remove(&file_num);
+                continue;
             }
-            if self.block_files.exists(file_num) {
-                let f = self.block_files.open(&FlatFilePos::new(file_num, 0), false)?;
+            let synced_open = match self.write_blk_handle {
+                Some((open_num, ref f)) if open_num == file_num => {
+                    Self::sync_file_data(f, true, file_num)?;
+                    true
+                }
+                _ => false,
+            };
+            if !synced_open {
+                let path = self.block_files.filename(&FlatFilePos::new(file_num, 0));
+                let f = OpenOptions::new().read(true).write(true).open(&path)?;
                 Self::sync_file_data(&f, true, file_num)?;
             }
+            self.dirty_blk_files.remove(&file_num);
         }
-        let dirty_rev = std::mem::take(&mut self.dirty_rev_files);
+
+        let dirty_rev: Vec<i32> = self.dirty_rev_files.iter().copied().collect();
         for file_num in dirty_rev {
-            if let Some((open_num, ref f)) = self.write_rev_handle {
-                if open_num == file_num {
-                    Self::sync_file_data(f, false, file_num)?;
-                    continue;
-                }
+            if self.is_block_pruned(file_num) {
+                self.dirty_rev_files.remove(&file_num);
+                continue;
             }
-            if self.undo_files.exists(file_num) {
-                let f = self.undo_files.open(&FlatFilePos::new(file_num, 0), false)?;
+            let synced_open = match self.write_rev_handle {
+                Some((open_num, ref f)) if open_num == file_num => {
+                    Self::sync_file_data(f, false, file_num)?;
+                    true
+                }
+                _ => false,
+            };
+            if !synced_open {
+                let path = self.undo_files.filename(&FlatFilePos::new(file_num, 0));
+                let f = OpenOptions::new().read(true).write(true).open(&path)?;
                 Self::sync_file_data(&f, false, file_num)?;
             }
+            self.dirty_rev_files.remove(&file_num);
         }
         Ok(())
     }
