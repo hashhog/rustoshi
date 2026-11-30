@@ -12811,3 +12811,53 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod perf_fix2_utxo_bloom_partition_main_tests {
+    use super::split_dbcache;
+
+    const MIB: usize = 1024 * 1024;
+
+    #[test]
+    fn split_dbcache_enforces_block_cache_floor_at_450_mib_and_preserves_default() {
+        // Default 2560 MiB: byte-for-byte 512 MiB RocksDB block cache + 2048 MiB coins cache.
+        assert_eq!(split_dbcache(2560), (512 * MIB, 2048 * MIB));
+
+        // Large budgets (>= 1500 MiB): 20% block / 80% coins split preserved byte-for-byte.
+        let total_8g = 8192 * MIB;
+        assert_eq!(split_dbcache(8192), (total_8g / 5, total_8g - total_8g / 5));
+
+        // Bitcoin Core's `-dbcache=450` default: 20% (90 MiB) thrashed ~280 MiB of
+        // CF_UTXO metadata near tip; enforce a 300 MiB block_cache floor while keeping
+        // `block + coins == 450 MiB` (150 MiB coins cache) so laptop anon stays bounded.
+        assert_eq!(split_dbcache(450), (300 * MIB, 150 * MIB));
+
+        // Intermediate lowered budgets (450..=1500 MiB) hold the 300 MiB block_cache floor
+        // and join smoothly with the 20% line at 1500 MiB.
+        assert_eq!(split_dbcache(600), (300 * MIB, 300 * MIB));
+        assert_eq!(split_dbcache(1000), (300 * MIB, 700 * MIB));
+        assert_eq!(split_dbcache(1500), (300 * MIB, 1200 * MIB));
+
+        // Budgets below 450 MiB cap block_cache at 2/3 of clamped total so coins_cache
+        // always keeps >= 1/3 of the budget and `block + coins == total` down to 4 MiB.
+        assert_eq!(split_dbcache(0), split_dbcache(4));
+        assert_eq!(split_dbcache(1), split_dbcache(4));
+        let (b4, c4) = split_dbcache(4);
+        assert_eq!(b4 + c4, 4 * MIB);
+        assert!(b4 >= 2 * MIB && c4 >= MIB, "4 MiB split: block={b4}, coins={c4}");
+        assert_eq!(split_dbcache(90), (60 * MIB, 30 * MIB));
+
+        // Upper clamp and monotonicity across the entire domain.
+        assert_eq!(split_dbcache(100_000), split_dbcache(65_536));
+        let mut prev_block = 0usize;
+        let mut prev_coins = 0usize;
+        for mib in [4usize, 8, 16, 64, 90, 180, 300, 450, 600, 1000, 1500, 2048, 2560, 4096, 8192, 65_536] {
+            let (block, coins) = split_dbcache(mib);
+            assert_eq!(block + coins, mib * MIB, "sum invariant broken at {mib} MiB");
+            assert!(block >= prev_block, "block_cache decreased at {mib} MiB: {block} < {prev_block}");
+            assert!(coins >= prev_coins, "coins_cache decreased at {mib} MiB: {coins} < {prev_coins}");
+            prev_block = block;
+            prev_coins = coins;
+        }
+    }
+}
