@@ -88,6 +88,70 @@ pub const META_DB_VERSION: &[u8] = b"db_version";
 ///      re-IBDed (`rm -rf <datadir>/chainstate`).
 pub const CURRENT_DB_VERSION: u32 = 2;
 
+/// Bloom filter bits per key on `CF_UTXO`.
+pub const UTXO_BLOOM_BITS_PER_KEY: f64 = 10.0;
+
+/// Target partition size (bytes) for `CF_UTXO` two-level SST index and bloom
+/// filter leaf blocks.
+pub const UTXO_METADATA_BLOCK_SIZE: usize = 4096;
+
+/// Minimum `--dbcache` total budget in MiB (matches Bitcoin Core's `MIN_DB_CACHE`).
+pub const MIN_DBCACHE_MIB: usize = 4;
+
+/// Maximum `--dbcache` total budget in MiB.
+pub const MAX_DBCACHE_MIB: usize = 65_536;
+
+/// Floor (MiB) for the RocksDB shared `block_cache` when `--dbcache` is lowered
+/// below 1,500 MiB (capped at `2/3` of total below 450 MiB so `coins_cache`
+/// always retains at least `1/3` and `block + coins == total`). At Core's
+/// `--dbcache=450` default this yields `300 MiB` `block_cache` + `150 MiB`
+/// `coins_cache`, holding even ~280 MiB of uncompacted legacy `CF_UTXO`
+/// metadata near tip without SST `pread` thrashing while bounding total RAM.
+pub const MIN_OPTIMIZED_BLOCK_CACHE_MIB: usize = 300;
+
+/// Split a `--dbcache` budget (MiB) into `(block_cache_bytes, coins_cache_bytes)`,
+/// summing to the exact clamped total (`[4, 65536]` MiB).
+///
+/// Above 1,500 MiB (including the 2,560 MiB default -> 512 MiB block + 2,048 MiB
+/// coins), RocksDB receives 20% and the in-memory coins cache receives 80%.
+/// Below 1,500 MiB, RocksDB's block cache holds a 300 MiB floor (capped at `2/3`
+/// of the total budget below 450 MiB) so lowered `--dbcache` values such as
+/// `--dbcache=450` do not thrash `CF_UTXO` SST metadata reads.
+pub fn split_dbcache(dbcache_mib: usize) -> (usize, usize) {
+    let mib = dbcache_mib.clamp(MIN_DBCACHE_MIB, MAX_DBCACHE_MIB);
+    let total = mib * 1024 * 1024;
+    let twenty_pct = total / 5;
+    let two_thirds = ((total as u128) * 2 / 3) as usize;
+    let floor = (MIN_OPTIMIZED_BLOCK_CACHE_MIB * 1024 * 1024).min(two_thirds);
+    let block = twenty_pct.max(floor);
+    let coins = total - block;
+    (block, coins)
+}
+
+/// Configure `CF_UTXO` `BlockBasedOptions` with partitioned two-level indexes
+/// and 4 KiB partitioned bloom filters.
+///
+/// Near the chain tip (~165M coins), unpartitioned SST bloom filters and
+/// single-level index blocks occupy ~280 MiB (~1.2 MiB filter + ~0.6 MiB index
+/// per 64 MiB SST), causing multi-GB `pread` thrashing per block whenever the
+/// shared block cache is smaller than the full metadata working set. With
+/// `TwoLevelIndexSearch` + `partition_filters`, only the ~2-4 MiB top-level
+/// index/filter directories are pinned in memory across all LSM levels, while
+/// 4 KiB leaf partitions are fetched on demand and cached in the high-priority
+/// LRU pool (`cache_index_and_filter_blocks_with_high_priority` defaults to
+/// `true` in RocksDB 10.x, paired with `LRUCache`'s default 0.5
+/// `high_pri_pool_ratio`). Existing unpartitioned SSTs remain readable without
+/// reindexing and rewrite into partitioned SSTs on subsequent compactions.
+pub fn configure_utxo_block_based_options(block_opts: &mut rocksdb::BlockBasedOptions) {
+    block_opts.set_bloom_filter(UTXO_BLOOM_BITS_PER_KEY, false);
+    block_opts.set_index_type(rocksdb::BlockBasedIndexType::TwoLevelIndexSearch);
+    block_opts.set_partition_filters(true);
+    block_opts.set_metadata_block_size(UTXO_METADATA_BLOCK_SIZE);
+    block_opts.set_cache_index_and_filter_blocks(true);
+    block_opts.set_pin_l0_filter_and_index_blocks_in_cache(true);
+    block_opts.set_pin_top_level_index_and_filter(true);
+}
+
 // ============================================================
 // ERROR TYPES
 // ============================================================
@@ -503,9 +567,9 @@ impl ChainDb {
                 block_opts.set_cache_index_and_filter_blocks(true);
                 block_opts.set_pin_l0_filter_and_index_blocks_in_cache(true);
 
-                // UTXO column family: add bloom filters for fast existence checks
+                // UTXO column family: partitioned two-level index + bloom filters
                 if *name == CF_UTXO {
-                    block_opts.set_bloom_filter(10.0, false);
+                    configure_utxo_block_based_options(&mut block_opts);
                 }
 
                 // Blocks column family: larger block size for sequential reads during IBD
@@ -1037,10 +1101,8 @@ impl ChainDb {
                 block_opts.set_block_cache(&cache);
 
                 if *name == CF_UTXO {
-                    // UTXO: heavy random reads, benefit from bloom filter
-                    block_opts.set_bloom_filter(10.0, false);
-                    block_opts.set_cache_index_and_filter_blocks(true);
-                    block_opts.set_pin_l0_filter_and_index_blocks_in_cache(true);
+                    // UTXO: heavy random reads — partitioned two-level index + bloom filters
+                    configure_utxo_block_based_options(&mut block_opts);
                     cf_opts.set_write_buffer_size(128 * 1024 * 1024); // 128 MB for UTXO
                 }
 

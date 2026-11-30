@@ -266,13 +266,11 @@ struct Cli {
     #[arg(long)]
     prune: Option<u64>,
 
-    /// Total UTXO cache budget in MiB. Mirrors Bitcoin Core's `-dbcache`, but
-    /// split blockbrew-style (`split_dbcache`): 80% to the in-memory coins
-    /// cache held in front of the on-disk chainstate, 20% to the RocksDB shared
-    /// block cache (which, unlike Core's leveldb, serves hot UTXO reads). A
-    /// larger budget is the single highest-leverage IBD speedup — coins created
-    /// and spent within the cache window never touch disk, old-coin spends hit
-    /// RAM, and the bigger block cache cuts SST index/filter/data misses. The
+    /// Total UTXO cache budget in MiB. Mirrors Bitcoin Core's `-dbcache`, split
+    /// (`split_dbcache`) between the in-memory coins cache (80% above 1500 MiB)
+    /// and the RocksDB shared block cache (20% above 1500 MiB, with a 300 MiB
+    /// floor capped at 2/3 of total when lowered so `--dbcache=450` gives
+    /// 300 MiB block + 150 MiB coins without SST metadata thrashing). The
     /// default (2560 MiB) splits to 2048 coins + 512 block, preserving prior
     /// runtime behaviour byte-for-byte; raise it (e.g. `--dbcache=8192`) on a
     /// box with spare RAM. See `bitcoin-core/src/kernel/caches.h`
@@ -3979,19 +3977,6 @@ fn main() -> anyhow::Result<()> {
     rt.block_on(async_main(cli))
 }
 
-/// Split a single `--dbcache` budget (MiB) into the RocksDB shared block cache
-/// and the in-memory coins cache, mirroring blockbrew's RocksDB-aware 80/20
-/// split (`blockbrew/cmd/blockbrew/main.go:computeCacheSplit`) and the spirit
-/// of Bitcoin Core's `kernel::CacheSizes` ("DB caches get a share, the rest
-/// goes to the coins cache", `bitcoin-core/src/kernel/caches.h`). A RocksDB
-/// backing store (unlike Core's leveldb) serves hot UTXO reads from its block
-/// cache, so the block cache earns a real 20% share rather than Core's tiny
-/// fixed caps.
-///
-/// Returns `(block_cache_bytes, coins_cache_bytes)`, summing to exactly the
-/// (clamped) total. Clamped to [4, 65536] MiB so a fat-fingered `--dbcache=0`
-/// cannot zero a cache. For the default 2560 MiB: 512 MiB block + 2048 MiB
-/// coins — byte-for-byte the prior hardcoded-512-block + 2048-coins behavior.
 /// Make the baked assumeUTXO base-tail bands retroactive.
 ///
 /// Snapshot activation persists a band via `put_base_tail_headers`, but that
@@ -4064,12 +4049,14 @@ fn backfill_assumeutxo_base_tails(
     }
 }
 
+/// Split a single `--dbcache` budget (MiB) into `(block_cache_bytes, coins_cache_bytes)`
+/// summing to the clamped `[4, 65536]` MiB total (`rustoshi_storage::split_dbcache`).
+/// Above 1500 MiB (including default 2560 MiB -> 512 MiB block + 2048 MiB coins),
+/// RocksDB gets 20% and the coins cache gets 80%; below 1500 MiB, RocksDB holds a
+/// 300 MiB floor (capped at 2/3 of total below 450 MiB) so `--dbcache=450` does not
+/// thrash SST metadata reads.
 fn split_dbcache(dbcache_mib: usize) -> (usize, usize) {
-    let mib = dbcache_mib.clamp(4, 65536);
-    let total = mib * 1024 * 1024;
-    let block = total / 5; // 20% -> RocksDB shared block cache
-    let coins = total - block; // 80% -> in-memory coins cache
-    (block, coins)
+    rustoshi_storage::split_dbcache(dbcache_mib)
 }
 
 /// The peer config's connection caps for `--maxconnections`: outbound
@@ -4352,10 +4339,11 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     // `bitcoin-core/src/kernel/caches.h`.
     let db_path = datadir.join("chainstate");
 
-    // `--dbcache` is the TOTAL cache budget. Split it (blockbrew-style 80/20,
-    // RocksDB-aware) into the RocksDB shared block cache and the in-memory
-    // coins cache; the block share replaces the formerly-hardcoded 512 MiB
-    // block cache so a single knob trades total RAM for fewer disk reads.
+    // `--dbcache` is the TOTAL cache budget. Split it (`split_dbcache`: 80/20
+    // above 1500 MiB, with a 300 MiB RocksDB block-cache floor capped at 2/3
+    // of total when lowered) into the RocksDB shared block cache and the
+    // in-memory coins cache so a single knob trades total RAM for fewer disk
+    // reads without SST metadata thrashing at `--dbcache=450`.
     // `dbcache_bytes` (the coins share) is computed once and used at every
     // `utxo_view` construction below; the block share is handed to RocksDB at
     // open time. The default 2560 MiB splits to 2048 coins + 512 block, exactly
@@ -12809,5 +12797,55 @@ mod tests {
             gate(&off_tip, vec![tip, side, off_tip.block_hash()], false, false),
             Err(None)
         );
+    }
+}
+
+#[cfg(test)]
+mod perf_fix2_utxo_bloom_partition_main_tests {
+    use super::split_dbcache;
+
+    const MIB: usize = 1024 * 1024;
+
+    #[test]
+    fn split_dbcache_enforces_block_cache_floor_at_450_mib_and_preserves_default() {
+        // Default 2560 MiB: byte-for-byte 512 MiB RocksDB block cache + 2048 MiB coins cache.
+        assert_eq!(split_dbcache(2560), (512 * MIB, 2048 * MIB));
+
+        // Large budgets (>= 1500 MiB): 20% block / 80% coins split preserved byte-for-byte.
+        let total_8g = 8192 * MIB;
+        assert_eq!(split_dbcache(8192), (total_8g / 5, total_8g - total_8g / 5));
+
+        // Bitcoin Core's `-dbcache=450` default: 20% (90 MiB) thrashed ~280 MiB of
+        // CF_UTXO metadata near tip; enforce a 300 MiB block_cache floor while keeping
+        // `block + coins == 450 MiB` (150 MiB coins cache) so laptop anon stays bounded.
+        assert_eq!(split_dbcache(450), (300 * MIB, 150 * MIB));
+
+        // Intermediate lowered budgets (450..=1500 MiB) hold the 300 MiB block_cache floor
+        // and join smoothly with the 20% line at 1500 MiB.
+        assert_eq!(split_dbcache(600), (300 * MIB, 300 * MIB));
+        assert_eq!(split_dbcache(1000), (300 * MIB, 700 * MIB));
+        assert_eq!(split_dbcache(1500), (300 * MIB, 1200 * MIB));
+
+        // Budgets below 450 MiB cap block_cache at 2/3 of clamped total so coins_cache
+        // always keeps >= 1/3 of the budget and `block + coins == total` down to 4 MiB.
+        assert_eq!(split_dbcache(0), split_dbcache(4));
+        assert_eq!(split_dbcache(1), split_dbcache(4));
+        let (b4, c4) = split_dbcache(4);
+        assert_eq!(b4 + c4, 4 * MIB);
+        assert!(b4 >= 2 * MIB && c4 >= MIB, "4 MiB split: block={b4}, coins={c4}");
+        assert_eq!(split_dbcache(90), (60 * MIB, 30 * MIB));
+
+        // Upper clamp and monotonicity across the entire domain.
+        assert_eq!(split_dbcache(100_000), split_dbcache(65_536));
+        let mut prev_block = 0usize;
+        let mut prev_coins = 0usize;
+        for mib in [4usize, 8, 16, 64, 90, 180, 300, 450, 600, 1000, 1500, 2048, 2560, 4096, 8192, 65_536] {
+            let (block, coins) = split_dbcache(mib);
+            assert_eq!(block + coins, mib * MIB, "sum invariant broken at {mib} MiB");
+            assert!(block >= prev_block, "block_cache decreased at {mib} MiB: {block} < {prev_block}");
+            assert!(coins >= prev_coins, "coins_cache decreased at {mib} MiB: {coins} < {prev_coins}");
+            prev_block = block;
+            prev_coins = coins;
+        }
     }
 }

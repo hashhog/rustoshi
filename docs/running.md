@@ -33,7 +33,7 @@ Flags use the `--name value` or `--name=value` form. Boolean flags are switched 
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--dbcache <MiB>` | 2560 | UTXO cache budget: 80% in-memory coins cache, 20% RocksDB block cache. Clamped to 4–65536. |
+| `--dbcache <MiB>` | 2560 | UTXO cache budget: 80% in-memory coins cache, 20% RocksDB block cache (with a 300 MiB RocksDB block-cache floor capped at 2/3 of `--dbcache` when lowered below 1500 MiB). Clamped to 4–65536. |
 | `--par <n>` | 0 | Script-verification threads. `0` = one per core (up to 16), `1` = serial, negative = leave that many cores free. |
 | `--assumevalid <hash\|0>` | built-in | Skip script checks below this block, as in Core. `0` verifies every script from genesis. |
 | `--prune <MiB>` | off | Keep about this many MiB of block data. `1`, or any value below 550, enables manual pruning only (`pruneblockchain`). |

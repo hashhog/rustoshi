@@ -72,7 +72,11 @@ pub use index_tip::{index_tip_advances, IndexTip, OptionalIndex, META_INDEX_TIP_
 pub use prune::{auto_prune, manual_prune_to_height, PruneCoordConfig, PruneOutcome, PRUNE_MANUAL_SENTINEL};
 pub use undo::{BlockUndo, TxUndo};
 pub use columns::*;
-pub use db::{ChainDb, StorageError, CURRENT_DB_VERSION};
+pub use db::{
+    configure_utxo_block_based_options, split_dbcache, ChainDb, StorageError, CURRENT_DB_VERSION,
+    MAX_DBCACHE_MIB, MIN_DBCACHE_MIB, MIN_OPTIMIZED_BLOCK_CACHE_MIB, UTXO_BLOOM_BITS_PER_KEY,
+    UTXO_METADATA_BLOCK_SIZE,
+};
 pub use flush_signal::ChainstateFlushSignal;
 pub use header_context::{
     diffbits_gate_for_header, expected_bits_for_child, window_floor, DiffBitsGate,
