@@ -9,13 +9,13 @@ A Bitcoin full node written from scratch in Rust. One of the ten [hashhog](https
 | Area | State |
 |---|---|
 | Block validation | Full consensus rules (BIP-16/34/65/66/68/112/113/141/143/147/341/342). Script interpreter checked against Core's `script_tests.json` and `sighash.json` vectors (`crates/consensus/tests/script_vectors.rs`, `sighash_vectors.rs`). |
-| UTXO set vs Core | `gettxoutsetinfo` `hash_serialized_3` matches Bitcoin Core on the same chain; [docs/status.md](docs/status.md) shows a 5-minute regtest check and how to run it on mainnet. |
+| UTXO set vs Core | Validated mainnet from genesis to height 958,794 with assumevalid off and matched Bitcoin Core's `gettxoutsetinfo` `hash_serialized_3` (`29692050…6e7af0`, 166,180,925 coins). [docs/status.md](docs/status.md) shows a 5-minute regtest check and how to reproduce on mainnet. |
 | RPC | 140 JSON-RPC methods with Core's names and result shapes; error codes for bad or missing parameters often differ. See [docs/rpc.md](docs/rpc.md). |
 | P2P | Headers-first sync, BIP-152 compact blocks, BIP-324 v2 transport, addrv2, BIP-157/158 filters (opt-in). Tests in `crates/network`. |
-| Test suite | `cargo test --workspace`: 4,374 passed, 1 failed (a test that races a shared counter; passes serially), 550 ignored. See [docs/status.md](docs/status.md#test-suite). |
+| Test suite | `cargo test --workspace`: 4,737 passed, 1 failed (a test that races a shared counter; passes serially), 548 ignored. See [docs/status.md](docs/status.md#test-suite). |
 | Wallet | Descriptor wallet, PSBT and coin selection work on regtest and are unit-tested. Not reviewed for custody: see [SECURITY.md](SECURITY.md). |
 
-Last updated: 2026-10-16.
+Last updated: 2026-12-14.
 
 ## Quick start
 
@@ -76,7 +76,7 @@ rustoshi/            binary crate: CLI, startup, sync loop (src/main.rs)
 crates/primitives/   hashes, transactions, blocks, serialization
 crates/crypto/       SHA-256, HASH160, secp256k1, sighash, address encodings
 crates/consensus/    script interpreter, chain params, validation, mempool, fee estimation
-crates/storage/      RocksDB chainstate, UTXO cache, block index, optional indexes
+crates/storage/      RocksDB chainstate, flat-file blocks/undo, UTXO cache, block index, optional indexes
 crates/network/      P2P messages, peer manager, header sync, block download
 crates/rpc/          JSON-RPC, REST and ZMQ servers
 crates/wallet/       HD/descriptor wallet, PSBT, miniscript, coin selection
