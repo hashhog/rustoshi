@@ -1,6 +1,6 @@
 # Status and how to check it
 
-Each row of the status table in the [README](../README.md) can be checked with the commands on this page. Last updated 2026-10-16, against the `master` commit of that date.
+Each row of the status table in the [README](../README.md) can be checked with the commands on this page. Last updated 2026-12-14, against the `master` commit of that date.
 
 ## Test suite
 
@@ -8,7 +8,7 @@ Each row of the status table in the [README](../README.md) can be checked with t
 cargo test --workspace --no-fail-fast
 ```
 
-On 2026-10-16 this ran 82 test binaries: 4,374 tests passed, 1 failed and 550 were ignored. The failure, `script_verification_counter_increments_by_verified_inputs` in `crates/consensus/tests/w105_checkqueue.rs`, reads a process-wide counter that other tests in the same binary also increment, so it fails only when tests run in parallel. Run serially it passes:
+On 2026-12-14 this ran 124 test binaries (plus 7 doctest suites): 4,737 tests passed, 1 failed and 548 were ignored. The failure, `script_verification_counter_increments_by_verified_inputs` in `crates/consensus/tests/w105_checkqueue.rs`, reads a process-wide counter that other tests in the same binary also increment, so it fails only when tests run in parallel. Run serially it passes:
 
 ```bash
 cargo test -p rustoshi-consensus --test w105_checkqueue -- --test-threads=1
